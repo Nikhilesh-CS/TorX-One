@@ -1,0 +1,6 @@
+{
+  "endpoint": "https://10.77.0.1:8443",
+  "serverId": "REPLACE_WITH_THE_64_LOWERCASE_HEX_SERVER_ID",
+  "certificateSha256": "REPLACE_WITH_THE_64_LOWERCASE_HEX_CERTIFICATE_DER_SHA256",
+  "enabled": false
+}

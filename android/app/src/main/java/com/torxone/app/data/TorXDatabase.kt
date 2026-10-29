@@ -11,6 +11,7 @@ import com.torxone.app.calls.CallHistoryDao
 
 @Database(
     entities = [
+        com.torxone.app.themes.SharedChatThemeEntity::class,
         ConversationEntity::class,
         MessageEntity::class,
         ContactEntity::class,
@@ -45,10 +46,11 @@ import com.torxone.app.calls.CallHistoryDao
         com.torxone.app.privacy.PendingMediaFile::class,
         com.torxone.app.scheduling.ScheduledMessageEntity::class
     ],
-    version = 20,
+    version = 21,
     exportSchema = true
 )
 abstract class TorXDatabase : RoomDatabase() {
+    abstract fun sharedChatThemeDao(): com.torxone.app.themes.SharedChatThemeDao
     abstract fun conversationDao(): ConversationDao
     abstract fun messageDao(): MessageDao
     abstract fun chatTimelineDao(): ChatTimelineDao
@@ -248,6 +250,10 @@ abstract class TorXDatabase : RoomDatabase() {
             override fun migrate(db: androidx.sqlite.db.SupportSQLiteDatabase) = com.torxone.app.privacy.MediaFileSchema.migrate(db)
         }
 
+        val MIGRATION_20_21 = object : androidx.room.migration.Migration(20, 21) {
+            override fun migrate(db: androidx.sqlite.db.SupportSQLiteDatabase) = com.torxone.app.themes.SharedThemeSchema.migrate(db)
+        }
+
         fun getInstance(
             context: Context,
             passphraseProvider: DatabasePassphraseProvider
@@ -265,7 +271,7 @@ abstract class TorXDatabase : RoomDatabase() {
                 context.applicationContext,
                 TorXDatabase::class.java,
                 "torxone.db"
-            ).addMigrations(MIGRATION_6_7, MIGRATION_7_8, MIGRATION_8_9, MIGRATION_9_10, MIGRATION_10_11, MIGRATION_11_12, MIGRATION_12_13, MIGRATION_13_14, MIGRATION_14_15, MIGRATION_15_16, MIGRATION_16_17, MIGRATION_17_18, MIGRATION_18_19, MIGRATION_19_20)
+            ).addMigrations(MIGRATION_6_7, MIGRATION_7_8, MIGRATION_8_9, MIGRATION_9_10, MIGRATION_10_11, MIGRATION_11_12, MIGRATION_12_13, MIGRATION_13_14, MIGRATION_14_15, MIGRATION_15_16, MIGRATION_16_17, MIGRATION_17_18, MIGRATION_18_19, MIGRATION_19_20, MIGRATION_20_21)
                 .addCallback(object : RoomDatabase.Callback() {
                     override fun onOpen(db: androidx.sqlite.db.SupportSQLiteDatabase) {
                         FeatureSchema.installSearchTriggers(db)

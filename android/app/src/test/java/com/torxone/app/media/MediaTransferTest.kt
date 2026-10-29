@@ -322,13 +322,14 @@ class MediaTransferTest {
     }
 
     class TestLocalMessageStateDao : LocalMessageStateDao {
-        override suspend fun getByMessageId(messageId: String): LocalMessageStateEntity? = null
-        override fun observeHiddenMessageIds(conversationId: String): Flow<List<String>> = flowOf(emptyList())
-        override suspend fun getHiddenMessageIds(conversationId: String): List<String> = emptyList()
-        override fun observeAllHiddenMessageIds(): Flow<List<String>> = flowOf(emptyList())
-        override suspend fun upsert(entity: LocalMessageStateEntity) {}
-        override suspend fun delete(messageId: String) {}
-        override suspend fun deleteByConversation(conversationId: String) {}
+        val states = ConcurrentHashMap<String, LocalMessageStateEntity>()
+        override suspend fun getByMessageId(messageId: String) = states[messageId]
+        override fun observeHiddenMessageIds(conversationId: String): Flow<List<String>> = flowOf(states.values.filter { it.conversationId == conversationId && it.hiddenLocally }.map { it.messageId })
+        override suspend fun getHiddenMessageIds(conversationId: String): List<String> = states.values.filter { it.conversationId == conversationId && it.hiddenLocally }.map { it.messageId }
+        override fun observeAllHiddenMessageIds(): Flow<List<String>> = flowOf(states.keys.toList())
+        override suspend fun upsert(entity: LocalMessageStateEntity) { states[entity.messageId] = entity }
+        override suspend fun delete(messageId: String) { states.remove(messageId) }
+        override suspend fun deleteByConversation(conversationId: String) { states.entries.removeIf { it.value.conversationId == conversationId } }
     }
 
     class TestProcessedEnvelopeDao : ProcessedEnvelopeDao {
@@ -450,9 +451,12 @@ class MediaTransferTest {
 
     private suspend fun setupPair(dedicatedMedia: Boolean = false,
                                   recoveryIdleMs: Long = MediaService.DEFAULT_RECOVERY_IDLE_MS,
-                                  onMissingChunks: (String) -> Unit = {}): Pair<TestNode, TestNode> {
+                                  onMissingChunks: (String) -> Unit = {},
+                                  bobConnectionDao: com.torxone.app.data.dao.ConnectionDao? = null,
+                                  bobDispatcher: kotlinx.coroutines.CoroutineDispatcher = Dispatchers.IO): Pair<TestNode, TestNode> {
         val alice = TestNode("alice")
         val bob = TestNode("bob")
+        bob.connManager.connectionDao = bobConnectionDao
 
         val relationshipId = "rel_alice_bob"
         val rootSecret = "shared-test-root-key-32-bytes!!!".toByteArray()
@@ -530,6 +534,7 @@ class MediaTransferTest {
             outboxDao = alice.outboxDao,
             localIdentityIdProvider = { alice.identityId },
             mediaStorage = alice.mediaStorage,
+            localMessageStateDao = alice.localStateDao,
             contactDao = aliceContacts,
             relationshipSendCoordinator = aliceSendCoordinator,
             sessionStore = alice.sessionStore,
@@ -540,6 +545,7 @@ class MediaTransferTest {
         )
 
         bob.mediaService = MediaService(
+            coroutineDispatcher = bobDispatcher,
             sessionCrypto = bob.crypto,
             connectionManager = bob.connManager,
             agent = bob.agent,
@@ -550,6 +556,7 @@ class MediaTransferTest {
             outboxDao = bob.outboxDao,
             localIdentityIdProvider = { bob.identityId },
             mediaStorage = bob.mediaStorage,
+            localMessageStateDao = bob.localStateDao,
             contactDao = bobContacts,
             relationshipSendCoordinator = bobSendCoordinator,
             sessionStore = bob.sessionStore,
@@ -637,6 +644,26 @@ class MediaTransferTest {
     // ═══════════════════════════════════════════════════════════════
     //  Tests
     // ═══════════════════════════════════════════════════════════════
+
+    @Test fun sharedWallpaperUsesEncryptedMediaWithoutAnOrdinaryPhotoBubble() = runBlocking {
+        val (alice, bob) = setupPair(dedicatedMedia = true)
+        try {
+            val bytes = ByteArray(45 * 1024) { (it * 19).toByte() }
+            val message = alice.mediaService!!.sendMedia("conv_alice_bob", "rel_alice_bob", alice.identityId, bob.identityId,
+                MediaType.IMAGE, "wallpaper.jpg", "image/jpeg", bytes,
+                purpose = com.torxone.app.themes.SharedThemePolicy.WALLPAPER_PURPOSE)
+            withTimeout(10_000) { while (bob.mediaDao.mediaMap.isEmpty()) delay(20) }
+            val received = bob.mediaDao.mediaMap.values.single()
+            assertEquals(MediaStatus.QUEUED.name, received.status)
+            assertTrue(alice.localStateDao.states[message]?.hiddenLocally == true)
+            assertTrue(bob.localStateDao.states[message]?.hiddenLocally == true)
+            assertEquals(com.torxone.app.themes.SharedThemePolicy.WALLPAPER_MESSAGE_TYPE, bob.msgDao.messages[message]?.type)
+            assertNotEquals(message, bob.convDao.getById("conv_alice_bob")?.lastMessageId)
+            bob.mediaService!!.resumeTransfer(received.mediaId)
+            withTimeout(15_000) { while (bob.mediaDao.getById(received.mediaId)?.status != MediaStatus.COMPLETE.name) delay(20) }
+            assertArrayEquals(bytes, File(bob.mediaDao.getById(received.mediaId)!!.localPath!!).readBytes())
+        } finally { alice.agent.stop(); bob.agent.stop() }
+    }
 
     @Test
     fun testImageChunkedTransferAndReassembly() = runBlocking {
@@ -1486,4 +1513,33 @@ class MediaTransferTest {
         alice.agent.stop()
         bob.agent.stop()
     }
+    @OptIn(kotlinx.coroutines.ExperimentalCoroutinesApi::class)
+    @Test fun deferredAcceptForUnconfirmedPairingKeepsDescriptorWithoutCrashingTorProcess() = kotlinx.coroutines.test.runTest {
+        val dao = com.torxone.app.agent.EndToEndPipelineTest.InMemoryConnectionDao()
+        val dispatcher = kotlinx.coroutines.test.StandardTestDispatcher(testScheduler)
+        val (alice, bob) = setupPair(dedicatedMedia = true, bobConnectionDao = dao, bobDispatcher = dispatcher)
+        try {
+            val connection = bob.connManager.getConnectionByRelationship("rel_alice_bob")!!
+            val mediaId = UUID.randomUUID().toString()
+            val key = MediaCrypto.generateMediaKey()
+            val encrypted = MediaCrypto.encrypt(key, byteArrayOf(1, 2, 3))
+            val descriptor = MediaDescriptor(mediaId = mediaId, type = MediaType.DOCUMENT,
+                mimeType = "application/octet-stream", fileName = "pending.bin", fileSize = 3,
+                encryptedSha256 = MediaCrypto.sha256Hex(encrypted), mediaKeyBase64 = Base64.getEncoder().encodeToString(key),
+                totalChunks = 1, chunkSize = MediaService.DEFAULT_CHUNK_SIZE)
+            val envelope = SecureEnvelope(conversationId = "conv_alice_bob", senderIdentity = alice.identityId,
+                recipientBinding = bob.identityId, messageType = MessageType.FILE, payload = MediaProtocolCodec.encodeDescriptor(descriptor))
+            // No confirmed durable row: the actual production send coordinator must reject FILE_ACCEPT.
+            assertTrue(bob.mediaService!!.handleIncomingDescriptor(connection, envelope))
+            testScheduler.runCurrent()
+            assertNotNull(bob.msgDao.getById(envelope.logicalMessageId))
+            assertNotNull(bob.mediaTransferDao.getByMediaId(mediaId))
+            assertEquals(TransferStatus.ACTIVE.name, bob.mediaTransferDao.getByMediaId(mediaId)!!.status)
+            assertEquals(0L, bob.connManager.getConnectionByRelationship(connection.relationshipId)!!.sendSequence)
+            assertTrue(bob.outboxDao.items.isEmpty())
+            // Release this test's detached recovery job instead of advancing its wall-clock quiet timer.
+            bob.mediaService!!.pauseTransfer(mediaId)
+        } finally { alice.agent.stop(); bob.agent.stop() }
+    }
+
 }

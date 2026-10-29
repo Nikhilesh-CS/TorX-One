@@ -17,6 +17,9 @@ import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.combinedClickable
+import androidx.compose.foundation.gestures.scrollBy
+import androidx.compose.ui.semantics.scrollBy
+import androidx.compose.ui.semantics.scrollToIndex
 import androidx.compose.foundation.gestures.Orientation
 import androidx.compose.foundation.gestures.draggable
 import androidx.compose.foundation.gestures.rememberDraggableState
@@ -32,6 +35,7 @@ import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.stateDescription
 import androidx.compose.ui.semantics.semantics
 import com.torxone.app.ui.components.*
+import androidx.compose.foundation.interaction.collectIsDraggedAsState
 import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
@@ -42,6 +46,7 @@ import androidx.compose.material.icons.automirrored.filled.Send
 import androidx.compose.material.icons.filled.*
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
+import androidx.compose.runtime.saveable.rememberSaveable
 import com.torxone.app.ui.theme.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -68,6 +73,7 @@ import com.torxone.app.data.entity.ConversationAppearanceEntity
 import com.torxone.app.data.entity.MessageDirection
 import com.torxone.app.media.MediaStatus
 import com.torxone.app.media.MediaType
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
@@ -471,13 +477,18 @@ fun ChatScreen(
     var latestRequested by remember { mutableStateOf(false) }
     val clipboardManager = LocalClipboardManager.current
 
-    var pendingAttachment by remember { mutableStateOf<PendingAttachment?>(null) }
+    var pendingAttachment by rememberSaveable(stateSaver = PendingAttachmentSaver) { mutableStateOf<PendingAttachment?>(null) }
+    var cameraCaptureUri by rememberSaveable { mutableStateOf<String?>(null) }
+    fun discardCapture(attachment: PendingAttachment?) {
+        if (attachment?.isCameraCapture == true) com.torxone.app.media.CameraCaptureStorage.discard(context, attachment.uri)
+    }
     var preparingAttachment by remember { mutableStateOf(false) }
     var attachmentError by remember { mutableStateOf<String?>(null) }
     var permissionError by remember { mutableStateOf<String?>(null) }
     fun stageAttachment(uri: android.net.Uri?, type: MediaType, fallback: String, forcedMime: String? = null) {
         if (uri != null) {
             attachmentError = null
+            discardCapture(pendingAttachment)
             pendingAttachment = PendingAttachment(resolveMediaFileName(context, uri, fallback),
                 forcedMime ?: context.contentResolver.getType(uri) ?: "application/octet-stream", type, uri = uri)
         }
@@ -491,15 +502,43 @@ fun ChatScreen(
     val docPickerLauncher = rememberLauncherForActivityResult(ActivityResultContracts.GetContent()) {
         stageAttachment(it, MediaType.DOCUMENT, "document")
     }
-    val cameraCaptureLauncher = rememberLauncherForActivityResult(ActivityResultContracts.TakePicturePreview()) { bitmap ->
-        if (bitmap != null) pendingAttachment = PendingAttachment("camera_${System.currentTimeMillis()}.jpg",
-            "image/jpeg", MediaType.IMAGE, cameraBitmap = bitmap)
+    val cameraCaptureContract = remember {
+        object : ActivityResultContracts.TakePicture() {
+            override fun createIntent(context: android.content.Context, input: android.net.Uri): android.content.Intent =
+                super.createIntent(context, input).apply {
+                    clipData = android.content.ClipData.newRawUri("Camera capture", input)
+                    addFlags(android.content.Intent.FLAG_GRANT_READ_URI_PERMISSION or android.content.Intent.FLAG_GRANT_WRITE_URI_PERMISSION)
+                }
+        }
+    }
+    val cameraCaptureLauncher = rememberLauncherForActivityResult(cameraCaptureContract) { captured ->
+        val uri = cameraCaptureUri?.let(android.net.Uri::parse)
+        cameraCaptureUri = null
+        if (captured && uri != null) {
+            discardCapture(pendingAttachment)
+            attachmentError = null
+            pendingAttachment = PendingAttachment(uri.lastPathSegment ?: "camera.jpg", "image/jpeg",
+                MediaType.IMAGE, uri = uri, isCameraCapture = true)
+        } else com.torxone.app.media.CameraCaptureStorage.discard(context, uri)
+    }
+    fun launchCamera() {
+        if (cameraCaptureUri != null || pendingAttachment != null) return
+        permissionError = null
+        try {
+            val uri = com.torxone.app.media.CameraCaptureStorage.create(context)
+            cameraCaptureUri = uri.toString()
+            cameraCaptureLauncher.launch(uri)
+        } catch (_: Exception) {
+            com.torxone.app.media.CameraCaptureStorage.discard(context, cameraCaptureUri?.let(android.net.Uri::parse))
+            cameraCaptureUri = null
+            permissionError = "Could not open the camera. Please try again."
+        }
     }
     val cameraPermissionLauncher = rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) { granted ->
-        if (granted) cameraCaptureLauncher.launch(null) else permissionError = "Camera permission is required to take a photo."
+        if (granted) launchCamera() else permissionError = "Camera permission is required to take a photo."
     }
     fun takePhoto() {
-        if (com.torxone.app.ui.permissions.PermissionHelper.isCameraGranted(context)) cameraCaptureLauncher.launch(null)
+        if (com.torxone.app.ui.permissions.PermissionHelper.isCameraGranted(context)) launchCamera()
         else cameraPermissionLauncher.launch(android.Manifest.permission.CAMERA)
     }
     val gifPickerLauncher = rememberLauncherForActivityResult(ActivityResultContracts.GetContent()) {
@@ -507,23 +546,20 @@ fun ChatScreen(
     }
     pendingAttachment?.let { attachment ->
         AttachmentPreview(attachment, preparingAttachment, attachmentError,
-            onCancel = { pendingAttachment = null; attachmentError = null }, onSend = {
+            onCancel = { discardCapture(attachment); pendingAttachment = null; attachmentError = null }, onSend = {
                 if (!preparingAttachment) coroutineScope.launch {
                     preparingAttachment = true
                     attachmentError = null
                     try {
-                        val bytes = if (attachment.cameraBitmap != null) withContext(kotlinx.coroutines.Dispatchers.Default) {
-                            java.io.ByteArrayOutputStream().use { output ->
-                                attachment.cameraBitmap.compress(android.graphics.Bitmap.CompressFormat.JPEG, 92, output)
-                                output.toByteArray()
-                            }
-                        } else attachment.uri?.let { readUriWithLimit(context, it) { error -> attachmentError = error } }
+                        // Send the original file bytes. Preview/thumbnail decoding never rewrites this image.
+                        val bytes = attachment.uri?.let { readUriWithLimit(context, it) { error -> attachmentError = error } }
                         if (bytes != null && bytes.isNotEmpty()) {
                             when (attachment.type) {
                                 MediaType.IMAGE -> onSendImage(attachment.name, bytes, attachment.mimeType)
                                 MediaType.VIDEO -> onSendVideo(attachment.name, bytes, attachment.mimeType)
                                 else -> onSendDocument(attachment.name, bytes, attachment.mimeType)
                             }
+                            discardCapture(attachment)
                             pendingAttachment = null
                         }
                     } catch (cancelled: kotlinx.coroutines.CancellationException) { throw cancelled }
@@ -534,7 +570,9 @@ fun ChatScreen(
     }
 
     var followLatest by remember { mutableStateOf(true) }
-    var previousCount by remember { mutableIntStateOf(0) }
+    val draggingTimeline by listState.interactionSource.collectIsDraggedAsState()
+    var userScrollPending by remember { mutableStateOf(false) }
+    var initialPositionApplied by remember { mutableStateOf(false) }
     var lastKnownMessageId by remember { mutableStateOf<String?>(null) }
     var unreadSinceScroll by remember { mutableIntStateOf(0) }
     var calendarRevision by remember { mutableIntStateOf(0) }
@@ -555,34 +593,45 @@ fun ChatScreen(
         chatTimeline(messages, entryUnreadMessageId, entryUnreadCount)
     }
     val messageIndices = remember(messages) { messages.mapIndexed { index, message -> message.logicalMessageId to index }.toMap() }
-    LaunchedEffect(listState, isLatestWindow) {
-        snapshotFlow { Triple(listState.isScrollInProgress, listState.layoutInfo.visibleItemsInfo.lastOrNull()?.index,
-            listState.layoutInfo.totalItemsCount) }.collect { (scrolling, last, total) ->
-            if (!scrolling && total > 0) {
-                followLatest = isLatestWindow && (last ?: 0) >= total - 2
-                if (followLatest) unreadSinceScroll = 0
+    LaunchedEffect(listState, isLatestWindow, messages.size) {
+        snapshotFlow { Triple(listState.isScrollInProgress, draggingTimeline, listState.layoutInfo) }
+            .collect { (scrolling, dragging, layout) ->
+                // A decoded photo changes layout without a user scroll. Do not interpret that
+                // resize as an instruction to stop following the newest message.
+                if (dragging) { userScrollPending = true; followLatest = false }
+                if (initialPositionApplied && !scrolling && layout.totalItemsCount > 0) {
+                    if (userScrollPending) {
+                        followLatest = isLatestWindow && !listState.canScrollForward
+                        userScrollPending = false
+                        if (followLatest) unreadSinceScroll = 0
+                    } else if (followLatest && isLatestWindow && layout.totalItemsCount == messages.size &&
+                        listState.canScrollForward && (initialMessageId == null || jumpApplied)) {
+                        listState.scrollToItem(messages.lastIndex)
+                    }
+                }
             }
-        }
     }
     LaunchedEffect(messages.lastOrNull()?.logicalMessageId, messages.size, isLatestWindow) {
         if (messages.isNotEmpty()) {
             val oldLastIndex = lastKnownMessageId?.let(messageIndices::get)
             val appended = if (oldLastIndex != null) messages.drop(oldLastIndex + 1) else emptyList()
             val outgoing = appended.any { it.direction == MessageDirection.OUTGOING }
-            val firstOpen = previousCount == 0
-            val entryIndex = entryUnreadMessageId?.let(messageIndices::get)
+            val firstOpen = !initialPositionApplied
+            // The first populated model can arrive before LazyColumn has measured its new items.
+            // Wait for that content before issuing a one-shot initial scroll; otherwise it clamps
+            // to the previous empty/short layout and no subsequent model change retries it.
             if (latestRequested && isLatestWindow) {
+                snapshotFlow { listState.layoutInfo.totalItemsCount }.first { it == messages.size }
                 listState.scrollToItem(messages.lastIndex)
+                initialPositionApplied = true
                 followLatest = true; unreadSinceScroll = 0; latestRequested = false
-            } else if (firstOpen && initialMessageId == null && entryIndex != null) {
-                listState.scrollToItem(entryIndex)
-                followLatest = false
             } else if ((initialMessageId == null || jumpApplied) && isLatestWindow && (firstOpen || followLatest || outgoing)) {
+                snapshotFlow { listState.layoutInfo.totalItemsCount }.first { it == messages.size }
                 listState.scrollToItem(messages.lastIndex)
+                initialPositionApplied = true
                 followLatest = true
                 unreadSinceScroll = 0
             } else if (!followLatest) unreadSinceScroll += appended.count { it.direction == MessageDirection.INCOMING }
-            previousCount = messages.size
             lastKnownMessageId = messages.last().logicalMessageId
         }
     }
@@ -590,7 +639,8 @@ fun ChatScreen(
         if (!jumpApplied && initialMessageId != null) {
             val index = messageIndices[initialMessageId]
             if (index != null) {
-                listState.scrollToItem(index); highlightedMessageId = initialMessageId
+                snapshotFlow { listState.layoutInfo.totalItemsCount }.first { it == messages.size }
+                listState.scrollToItem(index); initialPositionApplied = true; highlightedMessageId = initialMessageId
                 followLatest = false; jumpApplied = true
             } else if (requestedJumpId != initialMessageId && onJumpToMessage != null) {
                 requestedJumpId = initialMessageId
@@ -823,6 +873,28 @@ fun ChatScreen(
             verticalArrangement = Arrangement.spacedBy(2.dp),
             modifier = Modifier
                 .fillMaxSize()
+                .semantics {
+                    // Accessibility navigation is an explicit request to read another position,
+                    // just like dragging. Layout-only photo resizes are not navigation requests.
+                    scrollToIndex { index ->
+                        if (index !in messages.indices) false else {
+                            followLatest = false; userScrollPending = false
+                            coroutineScope.launch {
+                                listState.scrollToItem(index)
+                                followLatest = isLatestWindow && !listState.canScrollForward
+                            }
+                            true
+                        }
+                    }
+                    scrollBy { _, distance ->
+                        followLatest = false; userScrollPending = false
+                        coroutineScope.launch {
+                            listState.scrollBy(distance)
+                            followLatest = isLatestWindow && !listState.canScrollForward
+                        }
+                        true
+                    }
+                }
         ) {
             itemsIndexed(
                 items = timeline,
@@ -841,7 +913,12 @@ fun ChatScreen(
                     HorizontalDivider(Modifier.weight(1f))
                 }
                 if (item.startsGroup) Spacer(Modifier.height(5.dp))
-                MessageBubble(
+                if (message.isThemeChange) Text(
+                    if (message.direction == MessageDirection.OUTGOING) "You changed the chat theme" else "$contactName changed the chat theme",
+                    modifier = Modifier.fillMaxWidth().padding(vertical = 12.dp),
+                    style = MaterialTheme.typography.labelMedium,
+                    textAlign = androidx.compose.ui.text.style.TextAlign.Center)
+                else MessageBubble(
                     startsGroup = item.startsGroup,
                     endsGroup = item.endsGroup,
                     maximumWidth = maximumBubbleWidth,

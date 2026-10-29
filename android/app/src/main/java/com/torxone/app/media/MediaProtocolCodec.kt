@@ -47,6 +47,11 @@ object MediaProtocolCodec {
         dos.writeUTF(d.waveformBase64 ?: "")
         dos.writeInt(d.width ?: -1)
         dos.writeInt(d.height ?: -1)
+        if (d.purpose != null) {
+            validatePurpose(d.purpose, d.type, d.mimeType, d.fileSize)
+            dos.writeInt(0x54584D50) // TXMP: capability-gated media-purpose extension.
+            dos.writeUTF(d.purpose)
+        }
         dos.flush()
         return baos.toByteArray()
     }
@@ -77,6 +82,10 @@ object MediaProtocolCodec {
         val h = dis.readInt()
         val height = if (h < 0) null else h
 
+        val purpose = if (dis.available() == 0) null else {
+            require(dis.readInt() == 0x54584D50) { "Unknown media extension" }
+            dis.readUTF().also { validatePurpose(it, type, mimeType, fileSize) }
+        }
         require(dis.available() == 0) { "Trailing bytes in media descriptor" }
         require(mediaId.matches(Regex("[A-Za-z0-9_-]{1,128}"))) { "Invalid media ID" }
         require(fileSize in 1..MAX_MEDIA_BYTES) { "Invalid media size" }
@@ -100,8 +109,15 @@ object MediaProtocolCodec {
             thumbnailBase64 = thumbnailBase64,
             waveformBase64 = waveformBase64,
             width = width,
-            height = height
+            height = height,
+            purpose = purpose
         )
+    }
+
+    private fun validatePurpose(purpose: String, type: MediaType, mime: String, size: Long) {
+        require(purpose == com.torxone.app.themes.SharedThemePolicy.WALLPAPER_PURPOSE)
+        require(type == MediaType.IMAGE && mime == "image/jpeg" &&
+            size in 1..com.torxone.app.themes.SharedThemePolicy.MAX_WALLPAPER_BYTES.toLong())
     }
 
     // ─── MediaChunkPayload ────────────────────────────────────────────

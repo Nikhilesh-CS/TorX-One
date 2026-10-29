@@ -14,9 +14,10 @@ class OnionEndpointManager(
     context: Context,
     private val incomingTransportHub: IncomingTransportHub,
     @Suppress("UNUSED_PARAMETER") routeManager: TorRouteManager,
-    @Suppress("UNUSED_PARAMETER") connectionManager: ConnectionManager,
+    private val connectionManager: ConnectionManager,
     private val dispatcher: CoroutineDispatcher = Dispatchers.IO,
-    private val serverFactory: ((Int) -> ServerSocket)? = null
+    private val serverFactory: ((Int) -> ServerSocket)? = null,
+    private val mayMaintainPeer: suspend (String) -> Boolean = { false }
 ) {
     companion object {
         const val ONION_PORT = 17654
@@ -154,14 +155,37 @@ class OnionEndpointManager(
                 TorStreamFraming.readHeader(input)
             }
             val frames = TorIncomingFrameReader(it, stream, FRAME_READ_MS)
+            val replies by lazy { java.io.DataOutputStream(it.getOutputStream()) }
+            var maintenanceConnectionId: String? = null
             while (currentCoroutineContext().isActive && admission.isCurrent(epoch)) {
                 val payload = frames.readFrame() ?: break
+                if (payload.isEmpty()) {
+                    val relationship = admission.authenticatedRelationship(epoch, it) ?: break
+                    val connection = connectionManager.getConnectionByRelationship(relationship)
+                    if (connection?.connectionId != maintenanceConnectionId ||
+                        connection?.state != com.torxone.app.connection.ConnectionState.ACTIVE || !mayMaintainPeer(relationship)) break
+                    TorIoDeadline.watch(it, HEADER_READ_MS).use { _ ->
+                        replies.writeInt(TorStreamFraming.KEEPALIVE_PONG); replies.flush()
+                    }
+                    continue
+                }
                 // The funnel calls this only after verifying permanent HMAC, signed pairing,
                 // or media AEAD. Promotion reserves the verified relationship's quota.
                 val accepted = incomingTransportHub.onRawTorFrameReceived(payload) { relationship ->
                     admission.authenticate(epoch, it, relationship)
                 }
                 if (!accepted) break
+                val relationship = admission.authenticatedRelationship(epoch, it)
+                val connection = relationship?.let(connectionManager::getConnectionByRelationship)
+                if (maintenanceConnectionId == null && relationship != null &&
+                    connection?.state == com.torxone.app.connection.ConnectionState.ACTIVE && mayMaintainPeer(relationship)) {
+                    // Older senders ignore this read-half response and keep their original frame format.
+                    TorIoDeadline.watch(it, HEADER_READ_MS).use { _ ->
+                        replies.writeInt(TorStreamFraming.KEEPALIVE_CAPABILITY); replies.flush()
+                    }
+                    frames.enableKeepAlive()
+                    maintenanceConnectionId = connection.connectionId
+                }
             }
         }
     }

@@ -1,5 +1,7 @@
 package com.torxone.app.chat
 
+import com.torxone.app.protocol.MessageType
+
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
 import com.torxone.app.agent.DeliveryStatus
@@ -290,7 +292,8 @@ class ChatViewModel(
                 isDeleted = entity.deletedAt != null,
                 expiresAt = entity.expiresAt,
                 reactions = reactionSummaries,
-                media = mediaModel
+                media = mediaModel,
+                isThemeChange = entity.type == MessageType.CHAT_THEME.name
             )
         }
     }

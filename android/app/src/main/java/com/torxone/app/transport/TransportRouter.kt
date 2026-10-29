@@ -8,7 +8,7 @@ import kotlinx.coroutines.flow.firstOrNull
 import kotlinx.coroutines.withTimeoutOrNull
 import java.util.concurrent.ConcurrentHashMap
 
-/** Tor first; bounded candidates; unchanged opaque payload on authenticated fallback. */
+/** Bounded candidates; unchanged opaque payload across automatic failover. */
 class TransportRouter(
     private val torAttemptMs: Long = DeliveryTimeouts.TOR_ATTEMPT_MS,
     private val fallbackAttemptMs: Long = DeliveryTimeouts.FALLBACK_ATTEMPT_MS,
@@ -18,6 +18,7 @@ class TransportRouter(
     private val breaker: TorCircuitBreaker = TorCircuitBreaker()
 ) {
     private val transports = ConcurrentHashMap<TransportType, Transport>()
+    @Volatile var preferPrivateServer: Boolean = false
     private val _routingEvents = MutableSharedFlow<RoutingEvent>(extraBufferCapacity = 64)
     val routingEvents: SharedFlow<RoutingEvent> = _routingEvents.asSharedFlow()
 
@@ -36,9 +37,9 @@ class TransportRouter(
         (transports[TransportType.TOR] as? RecoverableTransport)?.invalidate(destination)
     }
     fun onAckTimeout(destination: TransportDestination, acceptedTransport: TransportType? = null) {
-        invalidateRelationship(destination)
-        // A fallback ACK timeout does not prove Tor failed. Restarted deliveries
-        // have no process-local attribution, so only invalidate their stale stream.
+        // A missing receipt on another transport does not invalidate a healthy Tor stream.
+        // Unknown attribution after restart remains conservative: retire that peer's stale stream.
+        if (acceptedTransport == null || acceptedTransport == TransportType.TOR) invalidateRelationship(destination)
         if (acceptedTransport == TransportType.TOR) breaker.missingAck(key(destination))
     }
     fun onAuthenticatedAck(destination: TransportDestination) { breaker.reset(key(destination)) }
@@ -49,9 +50,12 @@ class TransportRouter(
 
     private suspend fun route(destination: TransportDestination, payload: ByteArray): TransportResult {
         val fake = transports[TransportType.FAKE]
-        val candidates = if (fake != null) listOf(fake) else listOf(
+        val order = listOf(
             TransportType.TOR, TransportType.NEARBY, TransportType.WIFI_DIRECT, TransportType.WIFI_HALOW,
-            TransportType.GATEWAY, TransportType.LORA, TransportType.RELAY).mapNotNull(transports::get)
+            TransportType.GATEWAY, TransportType.LORA, TransportType.RELAY)
+        val candidates = if (fake != null) listOf(fake) else
+            (if (preferPrivateServer) listOf(TransportType.PRIVATE_SERVER) + order
+             else order + TransportType.PRIVATE_SERVER).mapNotNull(transports::get)
         var lastFailure = "No route for destination"
         var lastType = TransportType.TOR
         for (candidate in candidates) {

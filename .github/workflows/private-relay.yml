@@ -1,0 +1,30 @@
+name: Private relay checks
+
+on:
+  push:
+    paths: ['server/private-relay/**', '.github/workflows/private-relay.yml']
+  pull_request:
+    paths: ['server/private-relay/**', '.github/workflows/private-relay.yml']
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    defaults:
+      run:
+        working-directory: server/private-relay
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5
+        with:
+          go-version: '1.27.x'
+          check-latest: true
+          cache-dependency-path: server/private-relay/go.sum
+      - run: go mod verify
+      - run: go test -race -count=1 ./...
+      - run: go vet ./...
+      - run: CGO_ENABLED=0 go build -trimpath -o bin/torx-private-relay .

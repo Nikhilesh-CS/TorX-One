@@ -35,12 +35,17 @@ fun ChatAppearanceSheet(
     conversationId: String? = null,
     legacy: ConversationAppearanceEntity? = null,
     legacyFlow: Flow<ConversationAppearanceEntity?>? = null,
+    sharedCurrent: Flow<ResolvedChatAppearance?>? = null,
+    onSharedSave: (suspend (ChatAppearance) -> Unit)? = null,
     onDismiss: () -> Unit
 ) {
     val global = conversationId == null
-    val currentFlow = remember(repository, conversationId, legacy, legacyFlow) {
+    val currentFlow = remember(repository, conversationId, legacy, legacyFlow, sharedCurrent) {
         if (global) repository.observeDefault().map { ResolvedChatAppearance(it, false) }
-        else repository.observeConversation(requireNotNull(conversationId), legacyFlow ?: flowOf(legacy))
+        else {
+            val local = repository.observeConversation(requireNotNull(conversationId), legacyFlow ?: flowOf(legacy))
+            if (sharedCurrent != null) kotlinx.coroutines.flow.combine(local, sharedCurrent) { own, shared -> shared ?: own } else local
+        }
     }
     val current by currentFlow.collectAsState(initial = null)
     val default by repository.observeDefault().collectAsState(initial = ChatAppearance())
@@ -53,7 +58,7 @@ fun ChatAppearanceSheet(
     val pending = remember { mutableStateListOf<String>() }
     val scope = rememberCoroutineScope()
     LaunchedEffect(current) { if (!initialized && current != null) {
-        draft = requireNotNull(current).config; inherit = requireNotNull(current).inheritsDefault; initialized = true
+        draft = requireNotNull(current).config; inherit = onSharedSave == null && requireNotNull(current).inheritsDefault; initialized = true
     } }
     suspend fun discardPending(keep: String? = null) {
         pending.toList().filter { it != keep }.forEach { repository.discardDraftAsset(it) }
@@ -82,7 +87,8 @@ fun ChatAppearanceSheet(
             actions = { TextButton(enabled = initialized && !saving && !importing, onClick = { scope.launch {
                 saving = true; error = null
                 try {
-                    if (global) repository.setDefault(draft)
+                    if (onSharedSave != null) onSharedSave(if (inherit) default else draft)
+                    else if (global) repository.setDefault(draft)
                     else if (inherit) repository.useDefault(requireNotNull(conversationId))
                     else repository.setOverride(requireNotNull(conversationId), draft)
                     try { discardPending(if (inherit) null else draft.wallpaperAssetId); repository.cleanUnusedAssets() }
@@ -90,14 +96,15 @@ fun ChatAppearanceSheet(
                     catch (_: Exception) { /* Saved configuration remains authoritative; cleanup is best effort. */ }
                     onDismiss()
                 } catch (cancelled: CancellationException) { throw cancelled }
-                catch (_: Exception) { error = "Couldn't save appearance. Your previous settings are unchanged." }
+                catch (failure: Exception) { error = if (onSharedSave != null && failure is IllegalArgumentException) failure.message ?: "Couldn't share this theme." else "Couldn't save appearance. Try again." }
                 finally { saving = false }
-            } }) { Text(if (saving) "Saving…" else "Apply") } }
+            } }) { Text(if (saving) "Saving…" else if (onSharedSave != null) "Apply for both" else "Apply") } }
         ) }) { padding ->
             Column(Modifier.fillMaxSize().padding(padding).verticalScroll(rememberScrollState()).padding(16.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
-                Text("Wallpaper and appearance stay on this device.", style = MaterialTheme.typography.bodySmall)
+                Text(if (onSharedSave != null) "Theme and wallpaper photos are shared securely with this person. Either of you can change them; changes appear in the chat. Photos appear after their encrypted download finishes." else "Wallpaper and appearance stay on this device.", style = MaterialTheme.typography.bodySmall)
+                if (current?.wallpaperError == true) Text("The shared wallpaper could not be loaded. Choose a new photo to retry.", color = MaterialTheme.colorScheme.error)
                 if (!global) Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
-                    Text("Use default", Modifier.weight(1f), style = MaterialTheme.typography.titleMedium)
+                    Text(if (onSharedSave != null) "Use my default for both" else "Use default", Modifier.weight(1f), style = MaterialTheme.typography.titleMedium)
                     Switch(checked = inherit, onCheckedChange = { inherit = it; if (it) draft = default }, enabled = !saving && !importing,
                         modifier = Modifier.semantics { contentDescription = "Use global chat appearance" })
                 }

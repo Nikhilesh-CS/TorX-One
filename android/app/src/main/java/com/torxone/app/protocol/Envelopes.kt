@@ -118,6 +118,8 @@ enum class MessageType {
     CONTACT_BOOTSTRAP,
     CONTACT_BOOTSTRAP_ACK,
 
+    CHAT_THEME,
+
     // Reactions & edits
     REACTION,
     EDIT,
@@ -170,6 +172,7 @@ enum class MessageType {
  * presence, typing, and receipts are exempt.
  */
 fun MessageType.requiresApplicationSequence(): Boolean = when (this) {
+    MessageType.CHAT_THEME,
     MessageType.TEXT,
     MessageType.IMAGE,
     MessageType.VIDEO,

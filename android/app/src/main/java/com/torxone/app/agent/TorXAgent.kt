@@ -156,7 +156,7 @@ class TorXAgent(
             queueAuthenticator = authenticator
         )
         val rawPayload = ProtocolCodec.encodeTransportEnvelope(envelope)
-        val destination = destination(item)
+        val destination = destination(item).copy(ephemeral = true)
 
         val result = transportRouter.send(destination, rawPayload)
         Log.d(TAG, "[EPHEMERAL SEND]")

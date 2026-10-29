@@ -42,6 +42,9 @@ object LocalImagePreview {
         if (rotated !== bitmap) bitmap.recycle()
         return rotated
     }
+    fun uri(context: Context, uri: Uri, maxDimension: Int = 1600): Bitmap? =
+        decode({ context.contentResolver.openInputStream(uri) }, maxDimension)
+
     fun file(path: String?, maxDimension: Int = 1024): Bitmap? = path?.let(::File)?.takeIf(File::isFile)?.let { file ->
         decode({ file.inputStream() }, maxDimension)
     }

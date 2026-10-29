@@ -27,8 +27,8 @@ android {
         applicationId = "com.torxone.app"
         minSdk = 26
         targetSdk = 36
-        versionCode = 4
-        versionName = "0.1.1"
+        versionCode = 16
+        versionName = "0.1.2"
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
         buildConfigField("String", "TORX_STUN_URLS", buildConfigString("TORX_STUN_URLS"))
         buildConfigField("String", "TORX_TURN_URLS", buildConfigString("TORX_TURN_URLS"))
@@ -90,7 +90,7 @@ tasks.matching { it.name == "kspReleaseKotlin" }.configureEach {
 }
 
 dependencies {
-    // ── Compose BOM ──
+    // â”€â”€ Compose BOM â”€â”€
     val composeBom = platform("androidx.compose:compose-bom:2026.03.00")
     implementation(composeBom)
     implementation("androidx.compose.ui:ui")
@@ -101,7 +101,7 @@ dependencies {
     debugImplementation("androidx.compose.ui:ui-tooling")
     debugImplementation("androidx.compose.ui:ui-test-manifest")
 
-    // ── AndroidX core ──
+    // â”€â”€ AndroidX core â”€â”€
     implementation("androidx.core:core-ktx:1.18.0")
     implementation("androidx.lifecycle:lifecycle-runtime-ktx:2.10.0")
     implementation("androidx.lifecycle:lifecycle-runtime-compose:2.10.0")
@@ -110,7 +110,7 @@ dependencies {
     implementation("androidx.fragment:fragment-ktx:1.9.1")
     implementation("androidx.navigation:navigation-compose:2.9.8")
 
-    // ── Room (encrypted DB via SQLCipher) ──
+    // â”€â”€ Room (encrypted DB via SQLCipher) â”€â”€
     val roomVersion = "2.8.5"
     implementation("androidx.room:room-runtime:$roomVersion")
     implementation("androidx.room:room-ktx:$roomVersion")
@@ -119,25 +119,25 @@ dependencies {
     implementation("net.zetetic:sqlcipher-android:4.10.0@aar")
     implementation("androidx.sqlite:sqlite:2.7.1")
 
-    // ── Security / Crypto ──
+    // â”€â”€ Security / Crypto â”€â”€
     implementation("androidx.security:security-crypto:1.1.0")
     implementation("org.bouncycastle:bcprov-jdk18on:1.85")
 
-    // ── Nearby Connections ──
+    // â”€â”€ Nearby Connections â”€â”€
     implementation("com.google.android.gms:play-services-nearby:19.3.0")
 
-    // ── Embedded Tor runtime ──
+    // â”€â”€ Embedded Tor runtime â”€â”€
     implementation("info.guardianproject:tor-android:0.4.9.13")
     implementation("info.guardianproject:jtorctl:0.4.5.7")
     implementation("androidx.localbroadcastmanager:localbroadcastmanager:1.1.0")
 
-    // ── Coroutines ──
+    // â”€â”€ Coroutines â”€â”€
     implementation("org.jetbrains.kotlinx:kotlinx-coroutines-android:1.11.0")
 
-    // ── Serialization ──
+    // â”€â”€ Serialization â”€â”€
     implementation("org.jetbrains.kotlinx:kotlinx-serialization-json:1.11.0")
 
-    // ── CameraX (QR scanning) ──
+    // â”€â”€ CameraX (QR scanning) â”€â”€
     val cameraxVersion = "1.6.0"
     implementation("androidx.camera:camera-core:$cameraxVersion")
     implementation("androidx.camera:camera-camera2:$cameraxVersion")
@@ -145,19 +145,19 @@ dependencies {
     implementation("androidx.camera:camera-view:$cameraxVersion")
     implementation("androidx.exifinterface:exifinterface:1.4.2")
 
-    // ── ZXing (QR gen/scan) ──
+    // â”€â”€ ZXing (QR gen/scan) â”€â”€
     implementation("com.google.zxing:core:3.5.3")
 
-    // ── Biometric ──
+    // â”€â”€ Biometric â”€â”€
     implementation("androidx.biometric:biometric:1.1.0")
 
-    // ── DataStore ──
+    // â”€â”€ DataStore â”€â”€
     implementation("androidx.datastore:datastore-preferences:1.2.1")
 
-    // ── WebRTC (media engine for voice/video calls) ──
+    // â”€â”€ WebRTC (media engine for voice/video calls) â”€â”€
     implementation("io.getstream:stream-webrtc-android:1.3.10")
 
-    // ── Testing ──
+    // â”€â”€ Testing â”€â”€
     testImplementation("junit:junit:4.13.2")
     testImplementation("org.jetbrains.kotlinx:kotlinx-coroutines-test:1.11.0")
     testImplementation("app.cash.turbine:turbine:1.2.0")

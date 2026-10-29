@@ -1,0 +1,15 @@
+{
+  "serverId": "REPLACE_WITH_64_LOWERCASE_HEX_RANDOM_SERVER_ID",
+  "listen": "127.0.0.1:8443",
+  "tlsCert": "/etc/torx-relay/server.crt",
+  "tlsKey": "/etc/torx-relay/server.key",
+  "publicKeys": ["REPLACE_WITH_BASE64_EXISTING_ANDROID_ED25519_PUBLIC_KEY"],
+  "storePath": "/var/lib/torx-relay/relay.db",
+  "retentionSeconds": 86400,
+  "globalBytes": 67108864,
+  "mailboxBytes": 8388608,
+  "senderBytes": 8388608,
+  "globalMessages": 4096,
+  "mailboxMessages": 256,
+  "senderMessages": 256
+}

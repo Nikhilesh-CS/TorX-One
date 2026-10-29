@@ -77,6 +77,7 @@ fun SettingsScreen(
     onChatDefaultsClick: (() -> Unit)? = null,
     onUpdatesClick: (() -> Unit)? = null
 ) {
+    val settingsContext = androidx.compose.ui.platform.LocalContext.current
     var page by rememberSaveable { mutableStateOf(SettingsPage.ROOT) }
     var showAbout by rememberSaveable { mutableStateOf(false) }
     val pages = rememberSaveableStateHolder()
@@ -135,6 +136,9 @@ fun SettingsScreen(
                     }
                     SettingsPage.STORAGE -> SettingsToggle("Auto-download media", "Download incoming media automatically", autoDownloadMedia) { onDataChange("autoDownload", it) }
                     SettingsPage.CONNECTIONS -> {
+                        SettingsNavigationRow("Private server", "Optional encrypted mailbox and connection status", Icons.Default.Dns) {
+                            settingsContext.startActivity(android.content.Intent(settingsContext, com.torxone.app.transport.privateServer.PrivateServerActivity::class.java))
+                        }
                         SettingsToggle("Nearby connections", "Automatically discover nearby peers", autoConnectNearby) { onConnectionChange("autoNearby", it) }
                         SettingsToggle("Low bandwidth mode", "Reduce data usage", lowBandwidthMode) { onConnectionChange("lowBandwidth", it) }
                         SettingsDivider()

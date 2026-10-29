@@ -29,7 +29,9 @@ class EndToEndPipelineTest {
         private val insertOrder = ConcurrentHashMap<String, Long>()
         val items = ConcurrentHashMap<String, DeliveryItem>()
 
+        var insertFailure: Exception? = null
         override suspend fun insert(item: DeliveryItem) {
+            insertFailure?.let { throw it }
             insertOrder.putIfAbsent(item.deliveryId, seqCounter.incrementAndGet())
             items[item.deliveryId] = item
         }
@@ -479,6 +481,52 @@ class EndToEndPipelineTest {
         }
     }
 
+
+    @Test fun expiredAuthenticatedEphemeralMailboxFramesAreConsumedWithoutRefreshingPresence() = runTest {
+        val (alice, bob) = setupAliceAndBobNodes()
+        try {
+            val rel = "rel-alice-bob"
+            val conn = alice.connectionManager.getConnectionByRelationship(rel)!!
+            val presence = com.torxone.app.chat.PresenceService(bob.connectionManager, bob.sessionCrypto, bob.agent,
+                com.torxone.app.transport.nearby.DirectRouteTable(), { bob.identity.identityId },
+                coroutineScope = backgroundScope)
+            val dispatcher = IncomingDispatcher(connectionManager = bob.connectionManager,
+                sessionCrypto = bob.sessionCrypto, processedEnvelopeDao = bob.processedDao,
+                chatReceiver = bob.chatReceiver, deliveryReceiptHandler = bob.receiptHandler, agent = bob.agent,
+                localIdentityIdProvider = { bob.identity.identityId },
+                presenceHandler = PresenceHandler(presence), contactDao = bob.contactDao,
+                keyProtector = com.torxone.app.crypto.NoOpKeyProtector())
+            val now = System.currentTimeMillis()
+            fun raw(stamp: Long, recipient: String = bob.identity.identityId, validHmac: Boolean = true,
+                    kind: MessageType = MessageType.PRESENCE_UPDATE): ByteArray {
+                val id = UUID.randomUUID().toString()
+                val env = SecureEnvelope(protocolVersion = 1, logicalMessageId = id, conversationId = "conv-1",
+                    senderIdentity = alice.identity.identityId, recipientBinding = recipient, timestamp = stamp,
+                    messageType = kind,
+                    payload = PresenceUpdate(PresenceState.ONLINE, now).toByteArray())
+                val cipher = com.torxone.app.crypto.EphemeralCipher.encrypt(conn.sendAuth,
+                    ProtocolCodec.encodeSecureEnvelope(env),
+                    "torx-aad-v1:${conn.generation}:${conn.sendQueueId}".toByteArray())
+                val auth = if (validHmac) IdentityCrypto.computeQueueAuthenticator(conn.sendAuth, id, conn.sendQueueId, cipher) else ByteArray(32)
+                return ProtocolCodec.encodeTransportEnvelope(OpaqueTransportEnvelope(version = 1, envelopeId = id, queueAddress = conn.sendQueueId, opaqueCiphertext = cipher, queueAuthenticator = auth))
+            }
+            val before = bob.sessionStore.loadSession(rel)!!
+            assertTrue(dispatcher.dispatch(raw(now - 60_000), TransportType.PRIVATE_SERVER))
+            assertEquals(com.torxone.app.chat.PresenceStatus.UNKNOWN, presence.getPresence(rel).status)
+            assertNull(presence.getPresence(rel).lastSeenAt)
+            assertFalse(dispatcher.dispatch(raw(now - 60_000, validHmac = false), TransportType.PRIVATE_SERVER))
+            assertFalse(dispatcher.dispatch(raw(now - 60_000, recipient = "another-identity"), TransportType.PRIVATE_SERVER))
+            assertFalse(dispatcher.dispatch(raw(now + 60_000), TransportType.PRIVATE_SERVER))
+            assertFalse(dispatcher.dispatch(raw(now - 60_000, kind = MessageType.TEXT), TransportType.PRIVATE_SERVER))
+            assertTrue(bob.processedDao.records.isEmpty())
+            assertTrue(bob.outboxStore.items.isEmpty())
+            assertEquals(before.receiveMessageNumber, bob.sessionStore.loadSession(rel)!!.receiveMessageNumber)
+            assertArrayEquals(before.rootKey, bob.sessionStore.loadSession(rel)!!.rootKey)
+            assertTrue(dispatcher.dispatch(raw(now), TransportType.PRIVATE_SERVER))
+            assertEquals(com.torxone.app.chat.PresenceStatus.ONLINE, presence.getPresence(rel).status)
+        } finally { alice.stop(); bob.stop() }
+    }
+
     @Test fun torAdmissionRejectsBeforeRatchetCommitAndTheSameCiphertextCanBeRetried() = runBlocking {
         val (alice, bob) = setupAliceAndBobNodes()
         try {
@@ -562,6 +610,29 @@ class EndToEndPipelineTest {
         assertTrue("Condition timed out after ${timeoutMs}ms", condition())
     }
 
+    @Test fun privateMailboxRetainsCommittedFrameUntilAuthenticatedAckIsDurablyQueued() = runBlocking {
+        val (alice, bob) = setupAliceAndBobNodes()
+        try {
+            val relationship = "rel-alice-bob"
+            val connection = alice.connectionManager.getConnectionByRelationship(relationship)!!
+            val envelope = SecureEnvelope(protocolVersion = 1, logicalMessageId = "mailbox-ack-recovery",
+                conversationId = "conv-1", senderIdentity = alice.identity.identityId,
+                recipientBinding = bob.identity.identityId, directionSequence = alice.connectionManager.allocateSendSequence(relationship),
+                messageType = MessageType.TEXT, payload = "durable private message".toByteArray())
+            val ciphertext = alice.sessionCrypto.encrypt(relationship, ProtocolCodec.encodeSecureEnvelope(envelope),
+                "torx-aad-v1:${connection.generation}:${connection.sendQueueId}".toByteArray()).serialize()
+            val deliveryId = "mailbox-frame"
+            val raw = ProtocolCodec.encodeTransportEnvelope(OpaqueTransportEnvelope(version = 1, envelopeId = deliveryId, queueAddress = connection.sendQueueId,
+                opaqueCiphertext = ciphertext, queueAuthenticator = IdentityCrypto.computeQueueAuthenticator(connection.sendAuth, deliveryId, connection.sendQueueId, ciphertext)))
+            bob.outboxStore.insertFailure = java.io.IOException("Simulated ACK storage failure")
+            assertFalse("Keep server copy when recipient ACK is not durable", bob.incomingHub.onRawFrameReceived(raw, com.torxone.app.transport.TransportType.PRIVATE_SERVER))
+            assertEquals("Message commit must survive ACK enqueue failure", 1, bob.messageDao.messages.size)
+            assertFalse("Duplicate must also retain server copy while ACK storage is broken", bob.incomingHub.onRawFrameReceived(raw, com.torxone.app.transport.TransportType.PRIVATE_SERVER))
+            bob.outboxStore.insertFailure = null
+            assertTrue("Retry can be removed from mailbox only after ACK queue recovers", bob.incomingHub.onRawFrameReceived(raw, com.torxone.app.transport.TransportType.PRIVATE_SERVER))
+            assertEquals(1, bob.messageDao.messages.size)
+        } finally { alice.stop(); bob.stop() }
+    }
     private suspend fun setupAliceAndBobNodes(): Pair<Node, Node> {
         val alice = Node("Alice")
         val bob = Node("Bob")

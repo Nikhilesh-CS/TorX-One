@@ -1,0 +1,5 @@
+# Optional fragment for /etc/tor/torrc after installing Ubuntu's tor package.
+# Keep relay on 127.0.0.1:8443 in Tor-only mode. Preserve TLS through the onion.
+HiddenServiceDir /var/lib/tor/torx-relay/
+HiddenServiceVersion 3
+HiddenServicePort 443 127.0.0.1:8443

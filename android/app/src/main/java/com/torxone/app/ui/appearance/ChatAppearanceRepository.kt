@@ -20,7 +20,8 @@ import java.security.MessageDigest
 private val Context.chatAppearanceDataStore by preferencesDataStore("torx_chat_appearance")
 
 /** Local UI storage. No profile, media transport, or outbox dependencies. */
-class ChatAppearanceRepository(context: Context, preferenceStore: DataStore<Preferences>? = null) {
+class ChatAppearanceRepository(context: Context, preferenceStore: DataStore<Preferences>? = null,
+    private val additionalReferences: suspend () -> Set<String> = { emptySet() }) {
     private val context = context.applicationContext
     private val store = preferenceStore ?: this.context.chatAppearanceDataStore
     private val writes = sharedWrites
@@ -52,11 +53,15 @@ class ChatAppearanceRepository(context: Context, preferenceStore: DataStore<Pref
         val refs = referenced(prefs)
         withContext(Dispatchers.IO) { assets.cleanUnused(refs) }
     }
-    private fun referenced(prefs: Preferences): Set<String> = buildSet {
+    private suspend fun referenced(prefs: Preferences): Set<String> {
+        val shared = additionalReferences()
+        return buildSet {
+        addAll(shared)
         AppearanceCodec.decode(prefs[defaultKey]).wallpaperAssetId?.let(::add)
         prefs.asMap().forEach { (key, value) -> if (key.name.startsWith("chat_") && value is String) {
             AppearanceCodec.record(value)?.config?.wallpaperAssetId?.let(::add)
         } }
+    }
     }
     private fun checked(config: ChatAppearance): ChatAppearance {
         val safe = config.normalized()

@@ -62,6 +62,25 @@ class WallpaperAssetStorage(private val context: Context) {
         } finally { temp.delete() }
         return id
     }
+    /** The existing media service has authenticated/decrypted this file; copy exact JPEG bytes. */
+    suspend fun importReceived(file: File, expectedSha256: String): String = withContext(Dispatchers.IO) {
+        require(file.length() in 1..com.torxone.app.themes.SharedThemePolicy.MAX_WALLPAPER_BYTES.toLong())
+        val bytes = file.readBytes()
+        val hash = java.security.MessageDigest.getInstance("SHA-256").digest(bytes).joinToString("") { "%02x".format(it) }
+        require(hash == expectedSha256) { "Shared wallpaper integrity check failed" }
+        val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+        BitmapFactory.decodeByteArray(bytes, 0, bytes.size, bounds)
+        require(bounds.outMimeType == "image/jpeg" && bounds.outWidth > 0 && bounds.outHeight > 0 &&
+            bounds.outWidth.toLong() * bounds.outHeight <= 16_000_000L) { "Unsupported shared wallpaper" }
+        check(directory.isDirectory || directory.mkdirs())
+        val id = UUID.randomUUID().toString().replace("-", "")
+        val temp = File(directory, "$id.part")
+        try {
+            java.io.FileOutputStream(temp).use { it.write(bytes); it.fd.sync() }
+            check(temp.renameTo(File(directory, "$id.jpg")))
+        } finally { temp.delete() }
+        id
+    }
     suspend fun decode(id: String?, maxDimension: Int = 1600): Bitmap? = withContext(Dispatchers.IO) {
         val file = resolve(id) ?: return@withContext null
         val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }

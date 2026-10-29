@@ -73,7 +73,8 @@ class MediaService(
     private val chunkAttemptLimit: Int = DEFAULT_CHUNK_ATTEMPTS,
     private val chunkRetryBaseMs: Long = 1_000L,
     private val onMissingChunks: (String) -> Unit = {},
-    private val groupDao: GroupDao? = null
+    private val groupDao: GroupDao? = null,
+    private val localMessageStateDao: com.torxone.app.data.dao.LocalMessageStateDao? = null
 ) {
     companion object {
         const val DEFAULT_CHUNK_SIZE = 16 * 1024 // 16 KB chunks fit comfortably in framing
@@ -199,10 +200,15 @@ class MediaService(
         thumbnailBytes: ByteArray? = null,
         waveformData: ByteArray? = null,
         replyToMessageId: String? = null,
-        logicalMessageId: String? = null
+        logicalMessageId: String? = null,
+        purpose: String? = null
     ): String {
         require(rawBytes.size.toLong() in 1..MediaProtocolCodec.MAX_MEDIA_BYTES) { "Media file exceeds supported size" }
-        val expiresAt = securityPolicyService?.expiryForSend(conversationId, listOf(relationshipId), System.currentTimeMillis())
+        if (purpose != null) {
+            require(purpose == com.torxone.app.themes.SharedThemePolicy.WALLPAPER_PURPOSE && localMessageStateDao != null)
+            require(type == MediaType.IMAGE && mimeType == "image/jpeg" && rawBytes.size <= com.torxone.app.themes.SharedThemePolicy.MAX_WALLPAPER_BYTES)
+        }
+        val expiresAt = if (purpose != null) null else securityPolicyService?.expiryForSend(conversationId, listOf(relationshipId), System.currentTimeMillis())
         require(fileName.isNotBlank() && fileName.length <= 255 && '/' !in fileName && '\\' !in fileName)
         val mediaId = UUID.randomUUID().toString()
         mediaDiagnostic("QUEUED", relationshipId, conversationId, mediaId)
@@ -242,7 +248,8 @@ class MediaService(
                 waveformData = waveformData,
                 replyToMessageId = replyToMessageId,
                 logicalMessageId = logicalMessageId,
-                expiresAt = expiresAt
+                expiresAt = expiresAt,
+                purpose = purpose
             )
         }
     }
@@ -574,7 +581,8 @@ class MediaService(
         waveformData: ByteArray? = null,
         replyToMessageId: String? = null,
         logicalMessageId: String? = null,
-        expiresAt: Long? = null
+        expiresAt: Long? = null,
+        purpose: String? = null
     ): String {
         if (recipientId.isBlank() || recipientId == com.torxone.app.data.entity.ContactEntity.REMOTE_IDENTITY_UNKNOWN) {
             throw IllegalStateException("Security information for this contact needs to be refreshed. Reconnect or re-add this contact.")
@@ -601,7 +609,8 @@ class MediaService(
             chunkSize = chunkSize,
             durationMs = durationMs,
             thumbnailBase64 = thumbBase64,
-            waveformBase64 = waveBase64
+            waveformBase64 = waveBase64,
+            purpose = purpose
         )
 
         val protoMessageType = when (type) {
@@ -639,7 +648,7 @@ class MediaService(
                     logicalMessageId = messageId,
                     conversationId = conversationId,
                     senderId = localIdentityId,
-                    type = protoMessageType.name,
+                    type = if (purpose != null) com.torxone.app.themes.SharedThemePolicy.WALLPAPER_MESSAGE_TYPE else protoMessageType.name,
                     body = fileName,
                     direction = MessageDirection.OUTGOING,
                     status = DeliveryStatus.QUEUED.name,
@@ -703,6 +712,7 @@ class MediaService(
                 )
 
                 messageDao.insertIfAbsent(messageEntity)
+                if (purpose != null) requireNotNull(localMessageStateDao).upsert(LocalMessageStateEntity(messageId, conversationId))
                 mediaDao.insert(mediaEntity)
                 mediaTransferDao.upsert(transferEntity)
                 outboxDao?.insert(outboxEntity)
@@ -714,6 +724,7 @@ class MediaService(
                     MediaType.AUDIO -> "🎵 Audio"
                     MediaType.DOCUMENT -> "📄 $fileName"
                 }
+                if (purpose == null) {
                 conversationDao.updateLastMessage(
                     conversationId = conversationId,
                     messageId = messageId,
@@ -722,6 +733,7 @@ class MediaService(
                 )
                 conversationDao.unarchive(conversationId)
                 conversationDao.updateManuallyUnread(conversationId, false)
+                }
             }
         )
 
@@ -977,6 +989,9 @@ class MediaService(
             return false
         }
 
+        if (descriptor.purpose != null) {
+            require(envelope.groupMetadata == null && envelope.expiresAt == null && localMessageStateDao != null)
+        }
         val messageId = envelope.logicalMessageId
         val mediaId = descriptor.mediaId
         val isGroup = envelope.groupMetadata != null
@@ -1034,7 +1049,7 @@ class MediaService(
         val tempEncryptedFile = mediaStorage.getTempEncryptedFile(mediaId)
 
         // Check Low-Bandwidth / Auto-Download preference
-        val autoDownload = shouldAutoDownload(descriptor.type)
+        val autoDownload = descriptor.purpose == null && shouldAutoDownload(descriptor.type)
         val initialStatus = if (autoDownload) MediaStatus.DOWNLOADING else MediaStatus.QUEUED
 
         transactionRunner {
@@ -1046,7 +1061,7 @@ class MediaService(
                 logicalMessageId = messageId,
                 conversationId = conversationId,
                 senderId = envelope.senderIdentity,
-                type = envelope.messageType.name,
+                type = if (descriptor.purpose != null) com.torxone.app.themes.SharedThemePolicy.WALLPAPER_MESSAGE_TYPE else envelope.messageType.name,
                 body = descriptor.fileName,
                 direction = MessageDirection.INCOMING,
                 status = DeliveryStatus.DELIVERED.name,
@@ -1056,6 +1071,7 @@ class MediaService(
                 expiresAt = envelope.expiresAt
             )
             messageDao.insertIfAbsent(messageEntity)
+            if (descriptor.purpose != null) requireNotNull(localMessageStateDao).upsert(LocalMessageStateEntity(messageId, conversationId))
 
             val mediaEntity = MediaEntity(
                 mediaId = mediaId,
@@ -1103,7 +1119,7 @@ class MediaService(
                 MediaType.AUDIO -> "🎵 Audio"
                 MediaType.DOCUMENT -> "📄 ${descriptor.fileName}"
             }
-            conversationDao.updateLastMessage(
+            if (descriptor.purpose == null) conversationDao.updateLastMessage(
                 conversationId = conversationId,
                 messageId = messageId,
                 preview = previewText,
@@ -1114,7 +1130,16 @@ class MediaService(
         if (com.torxone.app.privacy.DisappearingPolicy.expired(envelope.expiresAt, System.currentTimeMillis())) return true
         if (autoDownload && dedicatedMediaTransport != null) {
             scope.launch(start = CoroutineStart.UNDISPATCHED) {
-                sendAccept(connection, conversationId, envelope.senderIdentity, mediaId)
+                try {
+                    sendAccept(connection, conversationId, envelope.senderIdentity, mediaId)
+                } catch (cancelled: CancellationException) { throw cancelled }
+                catch (_: Exception) {
+                    // The descriptor is already committed. A pairing/generation change must
+                    // defer FILE_ACCEPT, not crash the process and restart embedded Tor.
+                    // Keep transfer metadata/chunks for the existing bounded recovery worker.
+                    com.torxone.app.transport.DeliveryDiagnostics.event("media_accept_retry", connection.relationshipId,
+                        conversationId, mediaId, state = "ACCEPT_NOT_COMMITTED")
+                }
             }
             startDownloadRecovery(mediaId)
         }

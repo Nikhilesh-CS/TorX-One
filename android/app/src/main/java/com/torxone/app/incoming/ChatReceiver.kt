@@ -27,7 +27,8 @@ class ChatReceiver(
 
     suspend fun receiveTextMessage(
         connection: Connection,
-        envelope: SecureEnvelope
+        envelope: SecureEnvelope,
+        notify: Boolean = true
     ): Boolean {
         val messageId = envelope.logicalMessageId
         val text = String(envelope.payload, Charsets.UTF_8)
@@ -118,7 +119,7 @@ class ChatReceiver(
             conversationDao.updateUnreadCount(conversationId, 0)
         }
 
-        notificationManager?.handleIncomingTextMessage(
+        if (notify) notificationManager?.handleIncomingTextMessage(
             conversationId = conversationId,
             messageId = messageId,
             senderId = envelope.senderIdentity,
@@ -129,4 +130,12 @@ class ChatReceiver(
         Log.i(TAG, "[DB] persisted successfully")
         return true
     }
+    /** Theme handlers call this only after the dispatcher commits Room and ratchet state. */
+    suspend fun notifyCommittedMessage(messageId: String) {
+        val message = messageDao.getById(messageId) ?: return
+        if (message.type != MessageType.CHAT_THEME.name || message.deletedAt != null) return
+        notificationManager?.handleIncomingTextMessage(message.conversationId, message.logicalMessageId,
+            message.senderId, message.body ?: "Chat theme changed", message.createdAt)
+    }
+
 }

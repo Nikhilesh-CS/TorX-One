@@ -72,6 +72,11 @@ class TorXOneApplication : Application() {
     lateinit var transportRouter: TransportRouter
         private set
 
+    lateinit var privateServerPreferences: com.torxone.app.transport.privateServer.PrivateServerPreferences
+        private set
+    lateinit var privateServerTransport: com.torxone.app.transport.privateServer.PrivateServerTransport
+        private set
+
     lateinit var torXRadioManager: com.torxone.app.transport.lora.TorXRadioManager
         private set
     lateinit var haLowGatewayManager: com.torxone.app.transport.halow.HaLowGatewayManager
@@ -106,6 +111,9 @@ class TorXOneApplication : Application() {
     }
 
     lateinit var groupService: com.torxone.app.groups.GroupService
+        private set
+
+    lateinit var sharedChatThemeService: com.torxone.app.themes.SharedChatThemeService
         private set
 
     lateinit var mediaService: com.torxone.app.media.MediaService
@@ -149,6 +157,10 @@ class TorXOneApplication : Application() {
 
     lateinit var audioRouteManager: com.torxone.app.calls.AudioRouteManager
         private set
+
+    fun setTorUserActive(active: Boolean) {
+        if (::torTransport.isInitialized) torTransport.setUserActive(active)
+    }
 
     val applicationScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
 
@@ -390,6 +402,7 @@ class TorXOneApplication : Application() {
             ),
             groupMessageDeliveryDao = database.groupMessageDeliveryDao(),
             groupDao = database.groupDao(),
+            localMessageStateDao = database.localMessageStateDao(),
             securityPolicyService = securityPolicyService,
             onMissingChunks = { relationship ->
                 transportRouter.invalidateRelationship(com.torxone.app.transport.TransportDestination("", relationshipId = relationship))
@@ -518,7 +531,12 @@ class TorXOneApplication : Application() {
             transactionRunner = { block -> database.withTransaction { block() } },
             onBootstrapConfirmed = { torRouteManager.remove("invite-$it") }
         )
+        sharedChatThemeService = com.torxone.app.themes.SharedChatThemeService(this, database,
+            connectionManager, relationshipSendCoordinator, mediaService, chatReceiver,
+            { getLocalIdentityId() }, { settingsRepository.accentId.first() },
+            { !settingsRepository.isAppLockedNow() })
         val incomingDispatcher = IncomingDispatcher(
+            sharedChatThemeService = sharedChatThemeService,
             securityPolicyService = securityPolicyService,
             profileAvatarContext = this,
             featureDao = database.featureDao(),
@@ -601,14 +619,16 @@ class TorXOneApplication : Application() {
 
         // 9. Tor transport: opaque TorX ciphertext over an embedded v3 onion service.
         onionEndpointManager = OnionEndpointManager(
-            this, incomingTransportHub, torRouteManager, connectionManager
+            this, incomingTransportHub, torRouteManager, connectionManager,
+            mayMaintainPeer = { relationship -> database.contactDao().getByRelationshipId(relationship)?.isRemoteIdentityKnown == true }
         )
         torController = TorController(this, onionEndpointManager)
         torBootstrapManager = TorBootstrapManager(torController)
         torHealthMonitor = TorHealthMonitor(torController)
         torTransport = TorTransport(torController, torRouteManager,
             peerTorEndpoints = peerTorEndpoints,
-            relationshipForQueue = { connectionManager.getConnectionBySendQueue(it)?.relationshipId })
+            relationshipForQueue = { connectionManager.getConnectionBySendQueue(it)?.relationshipId },
+            relationshipActive = { connectionManager.getConnectionByRelationship(it)?.state == com.torxone.app.connection.ConnectionState.ACTIVE })
         transportRouter.registerTransport(torTransport)
         peerTorEndpoints.onVerifiedEndpointChanged = { relationship ->
             transportRouter.resetRelationship(relationship)
@@ -772,6 +792,37 @@ class TorXOneApplication : Application() {
             }
         }
 
+        // Optional private mailbox. Initialization failure must not prevent existing Tor/Nearby startup.
+        runCatching {
+            privateServerPreferences = com.torxone.app.transport.privateServer.PrivateServerPreferences(this)
+            val client = com.torxone.app.transport.privateServer.PrivateRelayHttp(identityRepository, { torController.socksPort() },
+                { config -> privateServerPreferences.config.value == config && config.enabled })
+            privateServerTransport = com.torxone.app.transport.privateServer.PrivateServerTransport(
+                configuration = privateServerPreferences.config,
+                http = client,
+                recipientFor = { destination ->
+                    val relationship = destination.relationshipId
+                    val connection = relationship?.let(connectionManager::getConnectionByRelationship)
+                    val contact = relationship?.let { database.contactDao().getByRelationshipId(it) }
+                    if (connection == null || connection.sendQueueId != destination.address || contact?.signingPublicKey?.size != 32) null
+                    else com.torxone.app.transport.privateServer.PrivateRelayProtocol.mailbox(contact.signingPublicKey)
+                },
+                localMailbox = { identityRepository.loadIdentity()?.let {
+                    com.torxone.app.transport.privateServer.PrivateRelayProtocol.mailbox(it.signingPublicKey)
+                } },
+                receive = { incomingTransportHub.onRawFrameReceived(it, com.torxone.app.transport.TransportType.PRIVATE_SERVER) },
+                abort = client::cancelAll,
+                onSuccess = {
+                    privateServerPreferences.lastSuccess = it
+                    com.torxone.app.transport.DeliveryDiagnostics.event("private_server_success", transport = com.torxone.app.transport.TransportType.PRIVATE_SERVER)
+                },
+                onConnectionRecovered = { agent.triggerImmediateRetry() },
+                lastSuccess = privateServerPreferences.lastSuccess
+            )
+            transportRouter.registerTransport(privateServerTransport)
+            transportRouter.preferPrivateServer = true
+        }.onFailure { android.util.Log.w("TorXOneApplication", "Private server configuration unavailable; existing transports retained") }
+
         // 9. Chat Feature Service
         chatService = ChatService(
             database = database,
@@ -820,8 +871,10 @@ class TorXOneApplication : Application() {
                 // Start background agent and transport only AFTER async initialization completes
                 securityPolicyService.cleanupDue()
                 securityPolicyService.start(applicationScope)
+                sharedChatThemeService.start(applicationScope)
                 com.torxone.app.chat.MessageLinkIndex(database).start(applicationScope)
                 agent.start()
+                if (::privateServerTransport.isInitialized) privateServerTransport.start(applicationScope)
                 torBootstrapManager.start()
                 com.torxone.app.transport.tor.NetworkRecoveryMonitor(
                     this@TorXOneApplication, applicationScope, torTransport,

@@ -1,0 +1,9 @@
+state/
+*.iso
+*.vdi
+*.vbox*
+*.key
+*.pem
+*.conf
+!*.conf.example
+config.json

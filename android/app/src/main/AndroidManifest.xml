@@ -34,6 +34,7 @@
     <!-- Foreground service -->
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE_DATA_SYNC" />
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE_REMOTE_MESSAGING" />
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE_MICROPHONE" />
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE_CAMERA" />
     <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
@@ -77,8 +78,10 @@
             android:name=".service.TorXCoreService"
             android:enabled="true"
             android:exported="false"
-            android:foregroundServiceType="dataSync" />
+            android:foregroundServiceType="remoteMessaging" />
 
+        <activity android:name=".transport.privateServer.PrivateServerActivity" android:exported="false"
+            android:theme="@style/Theme.TorXOne" />
         <activity android:name=".updates.UpdateActivity" android:exported="false"
             android:theme="@style/Theme.TorXOne" />
         <service android:name="androidx.work.impl.foreground.SystemForegroundService"
@@ -103,6 +106,10 @@
         <receiver
             android:name=".calls.CallActionReceiver"
             android:exported="false" />
+        <provider android:name=".media.CameraCaptureProvider"
+            android:authorities="${applicationId}.camera" android:exported="false" android:grantUriPermissions="true">
+            <meta-data android:name="android.support.FILE_PROVIDER_PATHS" android:resource="@xml/camera_capture_paths" />
+        </provider>
         <provider android:name="androidx.core.content.FileProvider"
             android:authorities="${applicationId}.media" android:exported="false" android:grantUriPermissions="true">
             <meta-data android:name="android.support.FILE_PROVIDER_PATHS" android:resource="@xml/media_paths" />

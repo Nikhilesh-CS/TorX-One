@@ -11,7 +11,8 @@ enum class TransportType {
     GATEWAY,
     WIFI_DIRECT,
     FAKE,
-    WEBRTC
+    WEBRTC,
+    PRIVATE_SERVER
 }
 
 sealed class TransportAvailability {
@@ -26,7 +27,9 @@ data class TransportDestination(
     /** Diagnostics only; these fields never grant route or peer authorization. */
     val deliveryId: String? = null,
     val conversationId: String? = null,
-    val applicationSequence: Long? = null
+    val applicationSequence: Long? = null,
+    /** Disposable presence/typing events must not enter a durable mailbox. */
+    val ephemeral: Boolean = false
 )
 
 sealed class TransportResult {

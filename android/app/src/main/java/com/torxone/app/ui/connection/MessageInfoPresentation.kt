@@ -37,7 +37,7 @@ data class MessageInfoPresentation(val rows: List<MessageInfoRow>, val canRetry:
                         terminalDelivery != null -> terminalDelivery.second
                         waiting -> "Waiting for peer. Retry delivery or rescan the peer's signed QR; encrypted data remains saved."
                         accepted.isNotEmpty() -> "Waiting for authenticated receiver acknowledgement"
-                        deliveries.any { it.status == "TRANSMITTING" } -> "Connecting to peer"
+                        deliveries.any { it.status == "TRANSMITTING" } -> "Sending message"
                         deliveries.any { it.status == "RETRY_WAIT" } -> "Retry scheduled; receiver delivery not confirmed"
                         else -> "Queued for an authenticated path"
                     })

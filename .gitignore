@@ -19,3 +19,7 @@ release-artifacts/
 /.android-sdk/
 __pycache__/
 *.py[cod]
+/.tools/
+/server/private-relay/bin/
+/infra/private-server/local/
+/server/private-relay/local/

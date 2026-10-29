@@ -56,7 +56,7 @@ data class ChatAppearance(
 
 @Serializable
 internal data class AppearanceRecord(val version: Int = 1, val inherit: Boolean = false, val config: ChatAppearance? = null)
-data class ResolvedChatAppearance(val config: ChatAppearance, val inheritsDefault: Boolean)
+data class ResolvedChatAppearance(val config: ChatAppearance, val inheritsDefault: Boolean, val wallpaperError: Boolean = false)
 
 internal object AppearanceCodec {
     private val json = Json { ignoreUnknownKeys = true; encodeDefaults = true }

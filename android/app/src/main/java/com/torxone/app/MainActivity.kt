@@ -164,7 +164,7 @@ fun TorXOneApp() {
         }
     }
     var showInviteDialog by remember { mutableStateOf(false) }
-    val appearanceRepository = remember(context) { com.torxone.app.ui.appearance.ChatAppearanceRepository(context) }
+    val appearanceRepository = remember(context) { com.torxone.app.ui.appearance.ChatAppearanceRepository(context, additionalReferences = { app.database.sharedChatThemeDao().assetReferences().toSet() }) }
     LaunchedEffect(appearanceRepository) {
         try { appearanceRepository.cleanUnusedAssets() }
         catch (cancelled: kotlinx.coroutines.CancellationException) { throw cancelled }
@@ -172,6 +172,7 @@ fun TorXOneApp() {
     }
     var showAppearanceEditor by remember { mutableStateOf(false) }
     var appearanceConversationId by remember { mutableStateOf<String?>(null) }
+    var appearanceShared by remember { mutableStateOf(false) }
     var clearScheduledSource by remember { mutableStateOf<(() -> Unit)?>(null) }
 
     // Ensure identity exists on startup (only when past onboarding)
@@ -239,8 +240,9 @@ fun TorXOneApp() {
     val lifecycleOwner = LocalLifecycleOwner.current
     DisposableEffect(lifecycleOwner, resolved, isAppUnlocked, settingsState.appLockEnabled) {
         fun updatePresence() {
-            app.presenceService.setForeground(resolved && (!settingsState.appLockEnabled || isAppUnlocked) &&
-                lifecycleOwner.lifecycle.currentState.isAtLeast(Lifecycle.State.STARTED))
+            val unlocked = resolved && (!settingsState.appLockEnabled || isAppUnlocked)
+            app.presenceService.setForeground(unlocked && lifecycleOwner.lifecycle.currentState.isAtLeast(Lifecycle.State.STARTED))
+            app.setTorUserActive(unlocked && lifecycleOwner.lifecycle.currentState.isAtLeast(Lifecycle.State.RESUMED))
         }
         val presenceObserver = LifecycleEventObserver { _, _ -> updatePresence() }
         lifecycleOwner.lifecycle.addObserver(presenceObserver)
@@ -248,6 +250,7 @@ fun TorXOneApp() {
         onDispose {
             lifecycleOwner.lifecycle.removeObserver(presenceObserver)
             app.presenceService.setForeground(false)
+            app.setTorUserActive(false)
         }
     }
     var backgroundTimestamp by remember { mutableLongStateOf(0L) }
@@ -589,8 +592,9 @@ fun TorXOneApp() {
             }.collectAsState(initial = null)
             val chatAppearance = appearance ?: com.torxone.app.data.entity.ConversationAppearanceEntity(screen.conversationId)
             val resolvedAppearance by remember(screen.conversationId) {
-                appearanceRepository.observeConversation(screen.conversationId,
-                    app.database.featureDao().observeAppearance(screen.conversationId))
+                kotlinx.coroutines.flow.combine(appearanceRepository.observeConversation(screen.conversationId,
+                    app.database.featureDao().observeAppearance(screen.conversationId)),
+                    app.sharedChatThemeService.observe(screen.conversationId)) { local, shared -> shared ?: local }
                     .map { it as com.torxone.app.ui.appearance.ResolvedChatAppearance? }
             }.collectAsState(initial = null)
             var entryUnreadMessageId by remember(screen.conversationId) { mutableStateOf<String?>(null) }
@@ -674,7 +678,8 @@ fun TorXOneApp() {
             } else if (conversation != null && localIdentity != null) {
                 val timeline = remember(screen.conversationId) {
                     com.torxone.app.ui.timeline.ChatTimelineRepository(app.database.chatTimelineDao(),
-                        screen.conversationId, screen.messageId ?: entryUnreadMessageId)
+                        // Ordinary opens load the newest window; only explicit message links anchor history.
+                        screen.conversationId, screen.messageId)
                 }
                 DisposableEffect(timeline, lifecycleOwner) {
                     fun syncVisibility() { timeline.setVisible(lifecycleOwner.lifecycle.currentState.isAtLeast(Lifecycle.State.STARTED)) }
@@ -742,7 +747,7 @@ fun TorXOneApp() {
                         chatAppearance = resolvedAppearance?.config,
                         entryUnreadMessageId = entryUnreadMessageId,
                         entryUnreadCount = entryUnreadCount,
-                        onEditAppearance = { appearanceConversationId = screen.conversationId; showAppearanceEditor = true },
+                        onEditAppearance = { appearanceShared = false; appearanceConversationId = screen.conversationId; showAppearanceEditor = true },
                         initialMessageId = screen.messageId,
                         appearance = chatAppearance,
                         onSaveAppearance = app.productivityService::saveAppearance,
@@ -875,7 +880,7 @@ fun TorXOneApp() {
                             chatAppearance = resolvedAppearance?.config,
                             entryUnreadMessageId = entryUnreadMessageId,
                             entryUnreadCount = entryUnreadCount,
-                            onEditAppearance = { appearanceConversationId = screen.conversationId; showAppearanceEditor = true },
+                            onEditAppearance = { appearanceShared = true; appearanceConversationId = screen.conversationId; showAppearanceEditor = true },
                             initialMessageId = screen.messageId,
                         appearance = chatAppearance,
                         onSaveAppearance = app.productivityService::saveAppearance,
@@ -1064,7 +1069,7 @@ fun TorXOneApp() {
                 onAudioCall = if (contactState.value?.isRemoteIdentityKnown == true) ({ placeContactCall(com.torxone.app.calls.CallType.VOICE) }) else null,
                 onVideoCall = if (contactState.value?.isRemoteIdentityKnown == true) ({ placeContactCall(com.torxone.app.calls.CallType.VIDEO) }) else null,
                 onSearch = { navigateTo(Screen.Search(screen.conversationId)) },
-                onTheme = { appearanceConversationId = screen.conversationId; showAppearanceEditor = true },
+                onTheme = { appearanceShared = true; appearanceConversationId = screen.conversationId; showAppearanceEditor = true },
                 onConnection = { showContactConnection = true },
                 onBackClick = {
                     navigateBack()
@@ -1155,7 +1160,7 @@ fun TorXOneApp() {
                 onProfileClick = { navigateTo(Screen.Profile) },
                 onSavedMessages = { navigateTo(Screen.SavedMessages) },
                 onSearchMessages = { navigateTo(Screen.Search(null)) },
-                onChatDefaultsClick = { appearanceConversationId = null; showAppearanceEditor = true },
+                onChatDefaultsClick = { appearanceShared = false; appearanceConversationId = null; showAppearanceEditor = true },
                 onPrivacyChange = { field, value -> settingsViewModel.setPrivacy(field, value) },
                 onNotificationChange = { field, value -> settingsViewModel.setNotification(field, value) },
                 onSecurityChange = { field, value ->
@@ -1290,8 +1295,12 @@ fun TorXOneApp() {
             appearanceConversationId?.let { app.database.featureDao().observeAppearance(it) }
                 ?: kotlinx.coroutines.flow.flowOf<com.torxone.app.data.entity.ConversationAppearanceEntity?>(null)
         }
+        val sharedFlow = remember(appearanceShared, appearanceConversationId) {
+            if (appearanceShared) app.sharedChatThemeService.observe(requireNotNull(appearanceConversationId)) else null
+        }
         com.torxone.app.ui.components.ChatAppearanceSheet(appearanceRepository,
-            conversationId = appearanceConversationId, legacyFlow = legacyFlow,
+            conversationId = appearanceConversationId, legacyFlow = legacyFlow, sharedCurrent = sharedFlow,
+            onSharedSave = if (appearanceShared) ({ value -> app.sharedChatThemeService.save(requireNotNull(appearanceConversationId), value) }) else null,
             onDismiss = { showAppearanceEditor = false })
     }
     if (showInviteDialog) {

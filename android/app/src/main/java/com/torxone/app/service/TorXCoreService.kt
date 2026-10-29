@@ -7,6 +7,7 @@ import android.app.Service
 import android.app.ForegroundServiceStartNotAllowedException
 import android.content.Context
 import android.content.Intent
+import android.content.pm.ServiceInfo
 import android.os.Build
 import android.os.IBinder
 import android.os.Handler
@@ -89,7 +90,12 @@ class TorXCoreService : Service() {
 
     private fun promoteToForeground(): Boolean {
         try {
-            startForeground(CORE_SERVICE_NOTIFICATION_ID, buildForegroundNotification())
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
+                startForeground(CORE_SERVICE_NOTIFICATION_ID, buildForegroundNotification(),
+                    ServiceInfo.FOREGROUND_SERVICE_TYPE_REMOTE_MESSAGING)
+            } else {
+                startForeground(CORE_SERVICE_NOTIFICATION_ID, buildForegroundNotification())
+            }
             return true
         } catch (error: IllegalStateException) {
             // Only the expected platform restriction is recoverable here. Preserve

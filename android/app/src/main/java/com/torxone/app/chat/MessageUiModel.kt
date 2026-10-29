@@ -65,7 +65,8 @@ data class MessageUiModel(
     val media: MediaUiModel? = null,
     val senderDisplayName: String? = null,
     val senderAvatarHash: String? = null,
-    val expiresAt: Long? = null
+    val expiresAt: Long? = null,
+    val isThemeChange: Boolean = false
 )
 
 /**

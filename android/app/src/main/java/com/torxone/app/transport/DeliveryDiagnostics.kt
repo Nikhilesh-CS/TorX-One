@@ -10,7 +10,7 @@ object DeliveryDiagnostics {
         "GENERATION_CHANGED", "INVALID_LENGTH", "INVALID_HMAC", "DECRYPT_OR_COMMIT_REJECTED", "ACK_COMMITTED",
         "RECOVERY_RETRY", "RECEIVER_RECONCILIATION_BUDGET", "UPLOAD_RETRY_BUDGET", "CHUNK_RETRY_BUDGET", "COMPLETION_NOT_COMMITTED",
         "MEDIA_LOCAL_COMPLETE", "UPLOAD_REJECTED", "RECONCILIATION_READ_REJECTED")
-    private val events = setOf("outbox_selected", "lane_worker_start", "route_lookup", "tor_attempt_start",
+    private val events = setOf("private_server_success", "outbox_selected", "lane_worker_start", "route_lookup", "tor_attempt_start",
         "tor_connect_success", "tor_connect_timeout", "tor_connect_failed", "tor_write_success", "tor_write_failed",
         "tor_send_failed", "transport_fallback", "transport_accepted", "ack_wait", "ack_received", "ack_enqueued",
         "ack_enqueue_failed", "retry_scheduled", "circuit_open", "circuit_half_open", "circuit_closed", "stream_created",

@@ -121,7 +121,11 @@ class ChatRedesignInteractionTest {
             onToggleReaction = { id, emoji -> selected = id to emoji }) } }
         compose.onNodeWithText("body-0").performTouchInput { longClick() }
         compose.onNodeWithContentDescription("More reactions").performClick()
-        compose.onNodeWithContentDescription("React with celebration").performClick()
+        compose.onNodeWithText("Search emoji").performTextInput("party popper")
+        compose.waitUntil(5_000) {
+            compose.onAllNodesWithContentDescription("React with party popper").fetchSemanticsNodes().isNotEmpty()
+        }
+        compose.onNodeWithContentDescription("React with party popper").performClick()
         compose.runOnIdle { assertEquals("id-0" to "🎉", selected) }
         compose.onNodeWithText("React to message").assertDoesNotExist()
     }

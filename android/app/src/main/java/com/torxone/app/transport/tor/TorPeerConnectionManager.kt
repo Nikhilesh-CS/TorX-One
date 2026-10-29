@@ -32,10 +32,16 @@ class TorPeerConnectionManager(
     private val attemptTimeoutMs: Long = DeliveryTimeouts.TOR_ATTEMPT_MS,
     maxActive: Int = 8,
     maxCallers: Int = 128,
-    maxCallersPerPeer: Int = 32
+    maxCallersPerPeer: Int = 32,
+    private val keepAliveEnabled: Boolean = false,
+    private val keepAliveIntervalMs: Long = 20_000,
+    private val keepAliveTimeoutMs: Long = 30_000,
+    private val keepAliveNegotiationMs: Int = 30_000,
+    private val mayKeepAlive: (String) -> Boolean = { true }
 ) {
     private data class Peer(val route: TorRoute, val socksPort: Int, val returnOnion: String,
                             val socket: Socket, val output: DataOutputStream, var activity: Long,
+                            var maintenanceStarted: Boolean = false,
                             var idleExpiry: java.util.concurrent.ScheduledFuture<*>? = null)
     private class PeerLane {
         val mutex = Mutex()
@@ -46,6 +52,11 @@ class TorPeerConnectionManager(
     }
     private val lanes = LinkedHashMap<String, PeerLane>(16, 0.75f, true)
     private val guard = Any()
+    private val maintenanceScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+    private val maintenance = java.util.concurrent.ConcurrentHashMap<Socket, TorPeerKeepAlive>()
+    @Volatile private var userActive = false
+
+    fun setUserActive(active: Boolean) { userActive = active }
     private val admission = TorOutboundAdmission(maxActive, maxCallers, minOf(maxCallersPerPeer, maxCallers))
     private val deadlines = java.util.concurrent.ScheduledThreadPoolExecutor(1) { task ->
         Thread(task, "Tor-stream-deadlines").apply { isDaemon = true }
@@ -54,6 +65,7 @@ class TorPeerConnectionManager(
     init {
         require(maxPeers > 0 && idleMs > 0 && writeTimeoutMs > 0 && headerTimeoutMs > 0 && attemptTimeoutMs > 0)
         require(connectTimeoutMs in 1..Int.MAX_VALUE.toLong())
+        require(keepAliveIntervalMs > 0 && keepAliveTimeoutMs > 0 && keepAliveNegotiationMs > 0)
     }
 
     suspend fun send(key: String, route: TorRoute, socksPort: Int, returnOnion: String, payload: ByteArray,
@@ -87,23 +99,14 @@ class TorPeerConnectionManager(
                         currentCoroutineContext().ensureActive()
                         synchronized(guard) {
                             if (lane.generation != epoch || peer.socket.isClosed) throw IOException("Tor generation changed")
-                            peer.activity = clock()
-                            peer.idleExpiry?.cancel(false)
-                            peer.idleExpiry = deadlines.schedule({
-                                val expired = mutableListOf<Socket>()
-                                synchronized(guard) {
-                                    if (lane.peer === peer && lane.users == 0 && clock() - peer.activity >= idleMs) {
-                                        detachLane(lane, expired); pruneUnused(expired)
-                                    }
-                                }
-                                closeSockets(expired)
-                            }, idleMs, TimeUnit.MILLISECONDS)
+                            touchPeer(lane, peer)
                         }
+                        startMaintenance(key, lane, peer, epoch)
                         DeliveryDiagnostics.forDestination("tor_write_success", diagnostic, TransportType.TOR)
                     } catch (error: Exception) {
                         peer.idleExpiry?.cancel(false)
                         synchronized(guard) { if (lane.peer === peer) lane.peer = null }
-                        runCatching { peer.socket.close() }
+                        closeSockets(listOf(peer.socket))
                         DeliveryDiagnostics.forDestination("tor_write_failed", diagnostic, TransportType.TOR,
                             state = if (error is CancellationException) "CANCELLED" else "IO_FAILURE")
                         throw error
@@ -117,6 +120,78 @@ class TorPeerConnectionManager(
                 val expired = mutableListOf<Socket>()
                 synchronized(guard) { lane.users--; pruneUnused(expired) }
                 closeSockets(expired)
+            } finally { reservation.close() }
+        }
+    }
+
+    // Caller holds guard. Teardown remains outside it, including maintenance-job cancellation.
+    private fun touchPeer(lane: PeerLane, peer: Peer) {
+        peer.activity = clock()
+        peer.idleExpiry?.cancel(false)
+        peer.idleExpiry = deadlines.schedule({
+            val expired = mutableListOf<Socket>()
+            synchronized(guard) {
+                if (lane.peer === peer && lane.users == 0 && clock() - peer.activity >= idleMs) {
+                    detachLane(lane, expired); pruneUnused(expired)
+                }
+            }
+            closeSockets(expired)
+        }, idleMs, TimeUnit.MILLISECONDS)
+    }
+
+    private fun retirePeer(lane: PeerLane, peer: Peer): Boolean {
+        val retired = mutableListOf<Socket>()
+        synchronized(guard) {
+            if (lane.peer === peer) { detachLane(lane, retired); pruneUnused(retired) }
+        }
+        closeSockets(retired)
+        return retired.isNotEmpty()
+    }
+
+    private fun startMaintenance(key: String, lane: PeerLane, peer: Peer, epoch: Long) {
+        if (!keepAliveEnabled) return
+        val keeper = synchronized(guard) {
+            if (lane.peer !== peer || peer.maintenanceStarted || peer.socket.isClosed) null else {
+                peer.maintenanceStarted = true
+                TorPeerKeepAlive(peer.socket, maintenanceScope, deadlines, { userActive && mayKeepAlive(key) },
+                    sendPing = { writeKeepAlive(key, lane, peer, epoch) },
+                    onBroken = {
+                        if (retirePeer(lane, peer)) DeliveryDiagnostics.event("stream_invalidated", key,
+                            transport = TransportType.TOR, state = "IO_FAILURE")
+                    },
+                    intervalMs = keepAliveIntervalMs, pongTimeoutMs = keepAliveTimeoutMs,
+                    negotiationTimeoutMs = keepAliveNegotiationMs).also { maintenance[peer.socket] = it }
+            }
+        }
+        keeper?.start()
+    }
+
+    private suspend fun writeKeepAlive(key: String, lane: PeerLane, peer: Peer, epoch: Long): Boolean {
+        val reservation = try { admission.reserve(key) } catch (_: IOException) { return false }
+        val owned = synchronized(guard) {
+            (userActive && mayKeepAlive(key) && lanes[key] === lane && lane.peer === peer && lane.generation == epoch && !peer.socket.isClosed)
+                .also { if (it) lane.users++ }
+        }
+        if (!owned) { reservation.close(); return false }
+        try {
+            // Heartbeats share this peer's write mutex and the existing global admission bound.
+            return withTimeoutOrNull(writeTimeoutMs) {
+                lane.mutex.withLock {
+                    reservation.activate()
+                    val current = synchronized(guard) {
+                        userActive && mayKeepAlive(key) && lane.peer === peer && lane.generation == epoch && !peer.socket.isClosed
+                    }
+                    if (!current) return@withLock false
+                    socketOperation(peer.socket, writeTimeoutMs) { TorStreamFraming.writeKeepAlive(peer.output) }
+                    synchronized(guard) { if (lane.peer === peer) touchPeer(lane, peer) }
+                    true
+                }
+            } ?: false
+        } finally {
+            try {
+                val retired = mutableListOf<Socket>()
+                synchronized(guard) { lane.users--; pruneUnused(retired) }
+                closeSockets(retired)
             } finally { reservation.close() }
         }
     }
@@ -185,7 +260,9 @@ class TorPeerConnectionManager(
         lane.peer = null
     }
 
-    private fun closeSockets(sockets: List<Socket>) { sockets.forEach { runCatching { it.close() } } }
+    private fun closeSockets(sockets: List<Socket>) {
+        sockets.forEach { socket -> maintenance.remove(socket)?.close(); runCatching { socket.close() } }
+    }
 
     private fun pruneUnused(retired: MutableList<Socket>) {
         val iterator = lanes.entries.iterator()

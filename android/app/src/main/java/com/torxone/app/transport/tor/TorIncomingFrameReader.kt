@@ -8,10 +8,17 @@ import java.net.Socket
 internal class TorIncomingFrameReader(
     private val socket: Socket,
     private val stream: PushbackInputStream,
-    private val frameTimeoutMs: Long
+    private val frameTimeoutMs: Long,
+    private val keepAliveMinimumMs: Long = 5_000
 ) {
     private val input = DataInputStream(stream)
+    init { require(keepAliveMinimumMs > 0) }
     private var receivedFrame = false
+    private var keepAliveAllowed = false
+    private var lastKeepAliveAt: Long? = null
+
+    // Only the endpoint manager calls this after the envelope was accepted and admission authenticated.
+    fun enableKeepAlive() { check(receivedFrame); keepAliveAllowed = true }
 
     fun readFrame(): ByteArray? {
         if (receivedFrame) {
@@ -20,8 +27,13 @@ internal class TorIncomingFrameReader(
             if (first < 0) return null
             stream.unread(first)
         }
-        val payload = TorIoDeadline.watch(socket, frameTimeoutMs).use { TorStreamFraming.readFrame(input) }
-        if (payload != null) receivedFrame = true
+        val payload = TorIoDeadline.watch(socket, frameTimeoutMs).use { TorStreamFraming.readFrame(input, keepAliveAllowed) }
+        if (payload != null && payload.isEmpty()) {
+            val now = System.nanoTime() / 1_000_000
+            require(lastKeepAliveAt?.let { now - it >= keepAliveMinimumMs } != false) { "Tor maintenance rate exceeded" }
+            lastKeepAliveAt = now
+        }
+        if (payload != null && payload.isNotEmpty()) receivedFrame = true
         return payload
     }
 }

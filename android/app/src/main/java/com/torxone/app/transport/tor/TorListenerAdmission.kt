@@ -54,6 +54,9 @@ internal class TorListenerAdmission(
             }
         }
     }
+    fun authenticatedRelationship(ticket: Long, socket: Socket): String? = synchronized(guard) {
+        if (open && ticket == generation) clients[socket] else null
+    }
     fun snapshot(): List<Socket> = synchronized(guard) { clients.keys.toList() }
     fun isCurrent(ticket: Long): Boolean = synchronized(guard) { open && generation == ticket }
     fun isOpen(): Boolean = synchronized(guard) { open }

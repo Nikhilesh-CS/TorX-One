@@ -72,7 +72,8 @@ class IncomingDispatcher(
     private val peerTorEndpoints: com.torxone.app.transport.tor.PeerTorEndpointRepository? = null,
     private val profileAvatarContext: android.content.Context? = null,
     private val featureDao: com.torxone.app.data.dao.FeatureDao? = null,
-    private val securityPolicyService: com.torxone.app.privacy.SecurityPolicyService? = null
+    private val securityPolicyService: com.torxone.app.privacy.SecurityPolicyService? = null,
+    private val sharedChatThemeService: com.torxone.app.themes.SharedChatThemeService? = null
 ) {
     companion object {
         private const val TAG = "IncomingDispatcher"
@@ -354,7 +355,10 @@ class IncomingDispatcher(
                 require(env.directionSequence == 0L && env.groupMetadata == null)
                 require(env.messageType in setOf(MessageType.PRESENCE_UPDATE, MessageType.TYPING_START, MessageType.TYPING_STOP))
                 val now = System.currentTimeMillis()
-                require(env.timestamp in (now - 45_000L)..(now + 5_000L))
+                require(env.timestamp > 0L && env.timestamp <= now + 5_000L)
+                // Already-authenticated disposable events may be left by an older relay client.
+                // Consume expired events without applying presence/typing or ratchet changes.
+                if (env.timestamp < now - 45_000L) return true
                 val key = "${connection.relationshipId}:${env.logicalMessageId}"
                 synchronized(ephemeralReplay) {
                     if (ephemeralReplay.containsKey(key)) return true
@@ -377,8 +381,7 @@ class IncomingDispatcher(
         if (existingProcessed != null) {
             Log.w(TAG, "[STAGE 5] Duplicate authenticated envelope; re-sending ACK")
             // Re-send ACK with original logical message ID
-            sendAck(connection, existingProcessed.logicalMessageId, opaqueEnvelope.envelopeId)
-            return true
+            return sendAck(connection, existingProcessed.logicalMessageId, opaqueEnvelope.envelopeId)
         }
         // Stage 6: Deserialize ciphertext
         val localId = localIdentityIdProvider()
@@ -401,6 +404,7 @@ class IncomingDispatcher(
         var decryptedEnvelope: SecureEnvelope? = null
         var acceptedReceipt: DeliveryReceiptHandler.CommittedAck? = null
         var acceptedReadReceiptId: String? = null
+        var acceptedThemeNoticeId: String? = null
         var requiresSequence = false
         var reservedSequence: Long? = null
 
@@ -512,6 +516,10 @@ class IncomingDispatcher(
                         }
                         MessageType.TYPING_START, MessageType.TYPING_STOP -> {
                             typingHandler?.handleTypingEvent(connection, secureEnvelope)
+                        }
+                        MessageType.CHAT_THEME -> {
+                            acceptedThemeNoticeId = requireNotNull(sharedChatThemeService) { "Shared themes unavailable" }
+                                .receive(connection, secureEnvelope)
                         }
                         MessageType.REACTION -> {
                             requireHandlerSuccess(reactionHandler?.handleReaction(secureEnvelope), "REACTION")
@@ -630,11 +638,16 @@ class IncomingDispatcher(
                 delivery = committedAck.originalEnvelopeId, state = "ACK_COMMITTED")
         }
         acceptedReadReceiptId?.let { deliveryReceiptHandler.afterReadCommit(it) }
+        acceptedThemeNoticeId?.let { id ->
+            try { sharedChatThemeService?.afterCommit(id) }
+            catch (cancelled: kotlinx.coroutines.CancellationException) { throw cancelled }
+            catch (_: Exception) { android.util.Log.w(TAG, "Theme notice notification deferred") }
+        }
         if (env != null && env.messageType.name.startsWith("CALL_")) {
             callHandler?.handleCallSignal(connection, env)
         }
         if (env != null && env.messageType != MessageType.DELIVERY_ACK) {
-            sendAck(connection, env.logicalMessageId, opaqueEnvelope.envelopeId, env.senderIdentity)
+            return sendAck(connection, env.logicalMessageId, opaqueEnvelope.envelopeId, env.senderIdentity)
         }
 
         return true
@@ -676,7 +689,7 @@ class IncomingDispatcher(
         originalMessageId: String,
         originalEnvelopeId: String,
         recipientBinding: String? = null
-    ) {
+    ): Boolean {
         try {
             val boundRecipient = recipientBinding
                 ?: contactDao?.getByRelationshipId(connection.relationshipId)?.remoteIdentityId
@@ -719,11 +732,13 @@ class IncomingDispatcher(
             Log.d(TAG, "[ACK] Enqueueing authenticated delivery ACK")
             agent.enqueue(deliveryItem)
             com.torxone.app.transport.DeliveryDiagnostics.event("ack_enqueued", connection.relationshipId, delivery = originalEnvelopeId)
+            return true
         } catch (e: Exception) {
             if (e is kotlinx.coroutines.CancellationException) throw e
             com.torxone.app.transport.DeliveryDiagnostics.event("ack_enqueue_failed", connection.relationshipId,
                 delivery = originalEnvelopeId, state = "IO_FAILURE")
             Log.e(TAG, "Failed to enqueue delivery ACK")
+            return false
         }
     }
 

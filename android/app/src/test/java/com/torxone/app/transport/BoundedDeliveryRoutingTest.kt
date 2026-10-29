@@ -111,6 +111,47 @@ class BoundedDeliveryRoutingTest {
         assertNull(breaker.acquire("peer"))
     }
 
+    @Test fun nonTorReceiptTimeoutDoesNotCloseWarmTorConnection() = runBlocking {
+        var connections = 0
+        val manager = TorPeerConnectionManager(socketFactory = {
+            connections++
+            object : Socket() {
+                private val output = ByteArrayOutputStream()
+                private var closed = false
+                override fun getOutputStream(): OutputStream = output
+                override fun isClosed() = closed
+                override fun close() { closed = true }
+            }
+        }, connectSocket = { _, _ -> })
+        val route = TorRoute("a".repeat(56) + ".onion")
+        val tor = object : Transport, RecoverableTransport {
+            override val type = TransportType.TOR
+            override fun availability() = flowOf(TransportAvailability.Available)
+            override fun invalidate(destination: TransportDestination) { manager.invalidate(requireNotNull(destination.relationshipId)) }
+            override suspend fun send(destination: TransportDestination, payload: ByteArray): TransportResult {
+                manager.send(requireNotNull(destination.relationshipId), route, 9050, "b".repeat(56) + ".onion", payload)
+                return TransportResult.Accepted(type)
+            }
+        }
+        val router = TransportRouter().apply { registerTransport(tor) }
+        val peer = TransportDestination("q", relationshipId = "peer")
+        val other = TransportDestination("r", relationshipId = "other")
+        try {
+            tor.send(peer, byteArrayOf(1)); tor.send(other, byteArrayOf(2))
+            assertEquals(2, connections)
+            for (accepted in listOf(TransportType.PRIVATE_SERVER, TransportType.NEARBY)) {
+                router.onAckTimeout(peer, accepted)
+                tor.send(peer, byteArrayOf(3))
+                assertEquals("Unrelated receipt timeout forced a new Tor socket", 2, connections)
+            }
+            router.onAckTimeout(peer, TransportType.TOR)
+            tor.send(other, byteArrayOf(4)); assertEquals(2, connections)
+            tor.send(peer, byteArrayOf(5)); assertEquals(3, connections)
+            router.onAckTimeout(peer)
+            tor.send(peer, byteArrayOf(6)); assertEquals(4, connections)
+        } finally { manager.closeAll() }
+    }
+
     @Test fun unavailablePreparationAndThrowingCandidateDoNotKillWorker() = runTest {
         val router = TransportRouter(preparationMs = 10)
         val tor = object : Transport, AddressableTransport {

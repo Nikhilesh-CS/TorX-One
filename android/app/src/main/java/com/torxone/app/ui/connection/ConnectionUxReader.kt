@@ -119,8 +119,8 @@ class ConnectionUxReader(
                 "Automatic attempts stopped after repeated failures. Messages stay saved. Retry delivery or rescan this peer's signed QR to repair its route."
             head?.status == "TRANSPORT_ACCEPTED" -> "Waiting for delivery acknowledgement" to
                 "The transport accepted bytes. This message remains pending until the peer confirms it was saved. Later ordered messages wait for this acknowledgement."
-            head?.status == "TRANSMITTING" -> "Connecting to peer" to
-                "Trying an authenticated path with a bounded timeout. Each other peer has an independent connection."
+            head?.status == "TRANSMITTING" -> "Sending message" to
+                "Sending encrypted data using an available secure connection."
             head != null && paths.none { it.routeReady } && currentTorState is TorConnectionState.Ready && tor?.routeReady == false ->
                 "No authenticated peer route" to "Messages stay saved. Rescan this peer's signed QR to refresh its authenticated address."
             head != null && currentTorState !is TorConnectionState.Ready && paths.none { it.routeReady } ->

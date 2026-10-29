@@ -20,6 +20,8 @@ import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.flow.collect
 import kotlinx.coroutines.flow.flowOf
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.test.*
 import org.junit.Assert.*
 import org.junit.Test
@@ -218,7 +220,13 @@ class ReceiptCommitRecoveryTest {
                 }
             })
         }
-        val agent = TorXAgent(router, store, coroutineDispatcher = StandardTestDispatcher(testScheduler),
+        // Room readers cannot see a transaction's uncommitted deletion. The map fake
+        // must provide the same visibility while decrypt/commit suspends on IO.
+        val transactionMutex = Mutex()
+        val committedStore = object : OutboxStore by store {
+            override suspend fun getPendingItems(): List<DeliveryItem> = transactionMutex.withLock { store.getPendingItems() }
+        }
+        val agent = TorXAgent(router, committedStore, coroutineDispatcher = StandardTestDispatcher(testScheduler),
             clock = { testScheduler.currentTime }, outboxPollIntervalMs = 5)
         val updates = mutableListOf<DeliveryUpdate>()
         backgroundScope.launch(UnconfinedTestDispatcher(testScheduler)) { agent.deliveryUpdates.collect { updates += it } }
@@ -246,7 +254,7 @@ class ReceiptCommitRecoveryTest {
             ChatReceiver(messages, EndToEndPipelineTest.InMemoryConversationDao(), ActiveConversationTracker()),
             handler, agent, localIdentityIdProvider = { "local" }, authenticatedRemoteIdentityProvider = { "remote" },
             keyProtector = NoOpKeyProtector(), sessionStore = sessions,
-            transactionRunner = { block ->
+            transactionRunner = { block -> transactionMutex.withLock {
                 transactionAttempts++
                 val oldMessages = messages.messages.toMap()
                 val oldOutbox = store.items.toMap()
@@ -262,7 +270,7 @@ class ReceiptCommitRecoveryTest {
                     sessions.sessions.clear(); sessions.sessions.putAll(oldSessions)
                     throw error
                 }
-            })
+            } })
         val ack = SecureEnvelope(1, "ack", "chat", "remote", "local", MessageType.DELIVERY_ACK,
             payload = DeliveryAck("message", "head").toByteArray())
         val ciphertext = senderCrypto.encrypt("rel", ProtocolCodec.encodeSecureEnvelope(ack),
@@ -275,7 +283,7 @@ class ReceiptCommitRecoveryTest {
             assertFalse(dispatcher.dispatch(raw, TransportType.TOR))
             assertEquals("Fault must happen inside the receipt transaction, after authentication/decryption", 1, transactionAttempts)
             runCurrent(); advanceTimeBy(20); runCurrent()
-            assertTrue(updates.isEmpty())
+            assertTrue("Rollback published updates: $updates; outbox: ${store.items}", updates.isEmpty())
             assertNull(breaker.acquire("rel"))
             assertEquals(0, sends)
             assertNotNull(store.items["head"])

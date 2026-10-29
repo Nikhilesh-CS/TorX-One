@@ -14,10 +14,12 @@ class TorTransport(
     private val routeManager: TorRouteManager,
     private val dispatcher: CoroutineDispatcher = Dispatchers.IO,
     private val peerTorEndpoints: PeerTorEndpointRepository? = null,
-    private val relationshipForQueue: (String) -> String? = { null }
+    private val relationshipForQueue: (String) -> String? = { null },
+    private val relationshipActive: (String) -> Boolean = { true }
 ) : Transport, AddressableTransport, RecoverableTransport {
     override val type = TransportType.TOR
-    private val peers = TorPeerConnectionManager()
+    private val peers = TorPeerConnectionManager(keepAliveEnabled = true, mayKeepAlive = relationshipActive)
+    fun setUserActive(active: Boolean) = peers.setUserActive(active)
 
     fun closePendingConnections() { peers.closeAll() }
     override fun invalidate(destination: TransportDestination) {

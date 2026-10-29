@@ -70,7 +70,8 @@ data class MediaDescriptor(
     val thumbnailBase64: String? = null,
     val waveformBase64: String? = null,
     val width: Int? = null,
-    val height: Int? = null
+    val height: Int? = null,
+    val purpose: String? = null
 )
 
 /**
