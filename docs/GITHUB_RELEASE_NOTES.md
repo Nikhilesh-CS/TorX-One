@@ -1,12 +1,6 @@
-TorX-One 0.1.2 (build 16)
+TorX-One 0.1.3 (build 17)
 
-- Share direct-chat themes, colours, bubble styles and custom wallpaper photos. Either participant can change them, with a notice in the chat.
-- Keep the newest message in view when photo previews finish loading, while preserving deliberate history scrolling.
-- Capture photos through the full-resolution camera-file flow.
-- Keep negotiated Tor peer connections warm during active use.
+- Restrict answering incoming calls to TorX-One’s call notification and in-app controls. Reject stale and duplicate answers without dismissing an unrelated call notification.
+- Install verified updates through Android’s PackageInstaller. TorX-One still checks the update’s integrity and signing identity, and Android still asks you to confirm installation.
 
-Both people must update and reconnect for shared themes and the negotiated Tor maintenance feature.
-
-Validation: 603 JVM tests and 23 isolated Android tests passed. Release assembly, lint (0 errors, 39 warnings), production signature, ZIP alignment and Tor JNI packaging checks passed.
-
-Live two-phone shared-theme delivery and this production APK's installed upgrade/startup remain unverified. The signed package is com.torxone.app, versionCode 16, minimum Android 8.0 (API 26).
+TorX-One requires Android 8.0 (API 26) or newer.
