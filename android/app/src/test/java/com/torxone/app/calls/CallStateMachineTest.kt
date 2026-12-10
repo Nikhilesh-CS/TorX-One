@@ -1,6 +1,11 @@
 package com.torxone.app.calls
 
+import java.util.concurrent.atomic.AtomicInteger
+import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ExperimentalCoroutinesApi
+import kotlinx.coroutines.async
+import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.test.runTest
 import org.junit.Assert.*
 import org.junit.Before
@@ -154,7 +159,7 @@ class CallStateMachineTest {
     }
 
     @Test
-    fun `onLocalAnswerReady transitions to CONNECTING and sends answer`() = runTest {
+    fun `onLocalAnswerReady sends answer for a claimed call`() = runTest {
         callManager.onIncomingOffer("ic-3", "c1", "r1", "bob", CallType.VOICE, "sdp")
         callManager.acceptCall("ic-3")
         callManager.onLocalAnswerReady("ic-3", "sdp-answer")
@@ -383,9 +388,44 @@ class CallStateMachineTest {
     @Test
     fun `accept with wrong callId does nothing`() = runTest {
         callManager.onIncomingOffer("ic-1", "c1", "r1", "bob", CallType.VOICE, "sdp")
-        callManager.acceptCall("wrong-id")
-        // Should still be ringing
+        assertFalse(callManager.acceptCall("wrong-id"))
+        assertFalse(fakeListener.createAnswerCalled)
+        // No answer callback means no answer-triggered notification cancellation.
         assertEquals(CallState.INCOMING_RINGING, callManager.activeCall.value!!.state)
+    }
+
+    @Test
+    fun `concurrent answers claim the ringing call once`() = runTest {
+        val dispatches = AtomicInteger()
+        callManager.callEventListener = object : CallEventListener by fakeListener {
+            override fun onCreateAnswer(session: CallSession) {
+                assertEquals(CallState.CONNECTING, session.state)
+                dispatches.incrementAndGet()
+            }
+        }
+        callManager.onIncomingOffer("ringing", "c1", "r1", "bob", CallType.VIDEO, "sdp")
+        val start = CompletableDeferred<Unit>()
+        val requests = List(32) {
+            async(Dispatchers.Default) {
+                start.await()
+                callManager.acceptCall("ringing")
+            }
+        }
+        start.complete(Unit)
+        assertEquals(1, requests.awaitAll().count { it })
+        assertEquals(1, dispatches.get())
+        assertEquals(CallState.CONNECTING, callManager.activeCall.value!!.state)
+    }
+
+    @Test
+    fun `declined and unclaimed calls cannot send an answer`() = runTest {
+        callManager.onIncomingOffer("ringing", "c1", "r1", "bob", CallType.VOICE, "sdp")
+        callManager.onLocalAnswerReady("ringing", "unclaimed")
+        assertFalse(fakeSignaling.sentAnswer)
+        callManager.declineCall("ringing")
+        assertFalse(callManager.acceptCall("ringing"))
+        assertFalse(fakeListener.createAnswerCalled)
+        assertFalse(fakeSignaling.sentAnswer)
     }
 
     @Test

@@ -106,7 +106,7 @@ class TorXCallService : Service() {
         scope.cancel()
 
         val app = application as TorXOneApplication
-        app.callNotificationManager.cancelAll()
+        app.callNotificationManager.cancelActiveNotification()
         app.audioRouteManager.stopCallAudio()
 
         Log.i(TAG, "TorXCallService destroyed")

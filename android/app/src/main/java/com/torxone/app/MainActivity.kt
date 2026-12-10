@@ -390,40 +390,6 @@ fun TorXOneApp() {
     val mainActivity = context as? MainActivity
     val currentIntent by mainActivity?.intentFlow?.collectAsState() ?: remember { mutableStateOf(null) }
 
-    var pendingAnswerCallId by remember { mutableStateOf<String?>(null) }
-    var pendingAnswerIsVideo by remember { mutableStateOf(false) }
-
-    val callPermissionLauncher = rememberLauncherForActivityResult(
-        ActivityResultContracts.RequestMultiplePermissions()
-    ) { results ->
-        val id = pendingAnswerCallId
-        if (id != null) {
-            val audioOk = results[android.Manifest.permission.RECORD_AUDIO] ?: PermissionHelper.isRecordAudioGranted(context)
-            val cameraOk = if (pendingAnswerIsVideo) {
-                results[android.Manifest.permission.CAMERA] ?: PermissionHelper.isCameraGranted(context)
-            } else true
-            if (audioOk && cameraOk) {
-                coroutineScope.launch {
-                    app.callManager.acceptCall(id)
-                    app.callNotificationManager.cancelIncomingNotification()
-                }
-                navigateTo(Screen.ActiveCall)
-            } else {
-                coroutineScope.launch {
-                    app.callManager.declineCall(id)
-                    app.callNotificationManager.cancelIncomingNotification()
-                }
-                android.widget.Toast.makeText(
-                    context,
-                    if (!audioOk) "Microphone permission is required to answer this call."
-                    else "Camera permission is required to answer this video call.",
-                    android.widget.Toast.LENGTH_LONG
-                ).show()
-            }
-            pendingAnswerCallId = null
-        }
-    }
-
     LaunchedEffect(app.callManager) {
         app.callManager.activeCall.collect { session ->
             if (session?.state == com.torxone.app.calls.CallState.INCOMING_RINGING && currentScreen != Screen.ActiveCall) {
@@ -434,36 +400,12 @@ fun TorXOneApp() {
 
     LaunchedEffect(currentIntent) {
         val targetIntent = currentIntent ?: return@LaunchedEffect
-        when (targetIntent.action) {
-            "ACTION_ANSWER_CALL" -> {
-                val callId = targetIntent.getStringExtra("callId") ?: return@LaunchedEffect
-                val isVideo = targetIntent.getBooleanExtra("isVideo", false)
-                val audioGranted = PermissionHelper.isRecordAudioGranted(context)
-                val cameraGranted = PermissionHelper.isCameraGranted(context)
-                val permsGranted = if (isVideo) audioGranted && cameraGranted else audioGranted
-                if (!permsGranted) {
-                    pendingAnswerCallId = callId
-                    pendingAnswerIsVideo = isVideo
-                    val needed = mutableListOf(android.Manifest.permission.RECORD_AUDIO)
-                    if (isVideo) needed.add(android.Manifest.permission.CAMERA)
-                    callPermissionLauncher.launch(needed.toTypedArray())
-                } else {
-                    coroutineScope.launch {
-                        app.callManager.acceptCall(callId)
-                        app.callNotificationManager.cancelIncomingNotification()
-                    }
-                    navigateTo(Screen.ActiveCall)
-                }
-            }
-            else -> {
-                val nav = targetIntent.getStringExtra("navigate_to")
-                val convId = targetIntent.getStringExtra("conversationId")
-                if (nav == "active_call") {
-                    navigateTo(Screen.ActiveCall)
-                } else if (!convId.isNullOrBlank()) {
-                    navigateTo(Screen.Chat(convId, "Chat"))
-                }
-            }
+        val destination = targetIntent.getStringExtra("navigate_to")
+        val conversationId = targetIntent.getStringExtra("conversationId")
+        if (destination == "active_call") {
+            navigateTo(Screen.ActiveCall)
+        } else if (!conversationId.isNullOrBlank()) {
+            navigateTo(Screen.Chat(conversationId, "Chat"))
         }
     }
 

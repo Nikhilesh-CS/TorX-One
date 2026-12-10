@@ -195,13 +195,17 @@ class CallManager(
     /**
      * User accepts incoming call.
      */
-    suspend fun acceptCall(callId: String) {
-        val session = _activeCall.value ?: return
-        if (session.callId != callId || session.state != CallState.INCOMING_RINGING) return
+    fun acceptCall(callId: String): Boolean {
+        val listener = callEventListener ?: return false
+        val session = _activeCall.value ?: return false
+        if (session.callId != callId || session.state != CallState.INCOMING_RINGING) return false
 
+        // The state claim excludes duplicate answers before any media or notification work.
+        val accepted = session.copy(state = CallState.CONNECTING)
+        if (!_activeCall.compareAndSet(session, accepted)) return false
         cancelRingingTimeout()
-        // WebRTC should create answer — UI triggers this
-        callEventListener?.onCreateAnswer(session)
+        listener.onCreateAnswer(accepted)
+        return true
     }
 
     /**
@@ -209,10 +213,11 @@ class CallManager(
      */
     suspend fun onLocalAnswerReady(callId: String, sdpAnswer: String) {
         val session = _activeCall.value ?: return
-        if (session.callId != callId) return
+        if (session.callId != callId || session.direction != CallDirection.INCOMING ||
+            session.state != CallState.CONNECTING
+        ) return
 
         callService.sendCallAnswer(session, sdpAnswer)
-        transition(callId, CallState.CONNECTING)
     }
 
     /**
@@ -222,9 +227,9 @@ class CallManager(
         val session = _activeCall.value ?: return
         if (session.callId != callId || session.state != CallState.INCOMING_RINGING) return
 
+        if (!_activeCall.compareAndSet(session, session.copy(state = CallState.DECLINED))) return
         cancelRingingTimeout()
         callService.sendDecline(session)
-        transition(callId, CallState.DECLINED)
         endCall(callId, CallEndReason.DECLINED)
     }
 
@@ -427,7 +432,7 @@ class CallManager(
             return
         }
         Log.d(TAG, "[STATE] Call state changed")
-        _activeCall.value = session.copy(state = newState)
+        _activeCall.compareAndSet(session, session.copy(state = newState))
     }
 
     private suspend fun endCall(callId: String, reason: CallEndReason) {
@@ -548,8 +553,9 @@ class CallManager(
                 }
                 CallState.INCOMING_RINGING -> {
                     Log.i(TAG, "[TIMEOUT] Incoming call missed")
-                    transition(callId, CallState.MISSED)
-                    endCall(callId, CallEndReason.NO_ANSWER)
+                    if (_activeCall.compareAndSet(session, session.copy(state = CallState.MISSED))) {
+                        endCall(callId, CallEndReason.NO_ANSWER)
+                    }
                 }
                 else -> {}
             }

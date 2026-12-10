@@ -107,18 +107,16 @@ class CallNotificationManager(private val context: Context) {
         )
 
         // Action: Answer
-        val answerIntent = Intent(context, CallActionReceiver::class.java).apply {
-            action = ACTION_ANSWER
-            putExtra(EXTRA_CALL_ID, callId)
-        }
-        val answerPending = PendingIntent.getBroadcast(
-            context, 1, answerIntent,
-            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+        val answerPending = PendingIntent.getActivity(
+            context, 1, IncomingCallAnswerActivity.intent(context, callId),
+            PendingIntent.FLAG_IMMUTABLE
         )
 
         // Action: Decline
         val declineIntent = Intent(context, CallActionReceiver::class.java).apply {
             action = ACTION_DECLINE
+            data = android.net.Uri.Builder().scheme("torxone-call").authority("decline")
+                .appendPath(callId).build()
             putExtra(EXTRA_CALL_ID, callId)
         }
         val declinePending = PendingIntent.getBroadcast(
@@ -154,7 +152,7 @@ class CallNotificationManager(private val context: Context) {
         val notification = builder.build()
 
         val nm = context.getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
-        nm.notify(INCOMING_NOTIFICATION_ID, notification)
+        nm.notify(callId, INCOMING_NOTIFICATION_ID, notification)
         Log.d(TAG, "Incoming call notification shown")
     }
 
@@ -229,9 +227,9 @@ class CallNotificationManager(private val context: Context) {
         return runtimeGranted && NotificationManagerCompat.from(context).areNotificationsEnabled()
     }
 
-    fun cancelIncomingNotification() {
+    fun cancelIncomingNotification(callId: String) {
         val nm = context.getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
-        nm.cancel(INCOMING_NOTIFICATION_ID)
+        nm.cancel(callId, INCOMING_NOTIFICATION_ID)
     }
 
     fun cancelActiveNotification() {
@@ -240,7 +238,10 @@ class CallNotificationManager(private val context: Context) {
     }
 
     fun cancelAll() {
-        cancelIncomingNotification()
+        val nm = context.getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
+        nm.activeNotifications.filter { it.id == INCOMING_NOTIFICATION_ID }.forEach {
+            nm.cancel(it.tag, it.id)
+        }
         cancelActiveNotification()
     }
 

@@ -103,6 +103,11 @@
             android:exported="false"
             android:foregroundServiceType="microphone|camera" />
 
+        <activity
+            android:name=".calls.IncomingCallAnswerActivity"
+            android:exported="false"
+            android:excludeFromRecents="true" />
+
         <receiver
             android:name=".calls.CallActionReceiver"
             android:exported="false" />

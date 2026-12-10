@@ -55,7 +55,10 @@ class CallCoordinator(
     private suspend fun prepareMedia(session: CallSession): Boolean {
         return try {
             val relayOnly = relayOnlyProvider()
-            if (callManager.activeCall.value?.callId != session.callId) return false
+            val current = callManager.activeCall.value
+            if (current == null || current.callId != session.callId ||
+                (session.direction == CallDirection.INCOMING && current.state != CallState.CONNECTING)
+            ) return false
             webRtcClient.createPeerConnection(session.callId, relayOnly)
             TorXCallService.start(context)
             webRtcClient.createAudioTrack()
@@ -95,36 +98,37 @@ class CallCoordinator(
         scope.launch {
             val contact = contactDao.getByRelationshipId(session.relationshipId)
             val peerName = contact?.displayName ?: session.peerIdentityId.take(8)
-            callNotificationManager.showIncomingCallNotification(session.callId, peerName, session.type)
+            val current = callManager.activeCall.value
+            if (current != null && current.callId == session.callId && current.state == CallState.INCOMING_RINGING) {
+                callNotificationManager.showIncomingCallNotification(session.callId, peerName, session.type)
+            }
         }
     }
 
     override fun onCreateAnswer(session: CallSession) {
         scope.launch {
-        Log.d(TAG, "onCreateAnswer")
-        callNotificationManager.cancelIncomingNotification()
-        if (!prepareMedia(session)) return@launch
-        val sdpOffer = remoteOffers.remove(session.callId)
-        if (sdpOffer != null) {
+            Log.d(TAG, "onCreateAnswer")
+            val sdpOffer = remoteOffers.remove(session.callId)
+            if (sdpOffer == null) {
+                callManager.onCallFailed(session.callId, "Remote SDP offer is unavailable")
+                return@launch
+            }
+            if (!prepareMedia(session)) return@launch
+            val current = callManager.activeCall.value
+            if (current == null || current.callId != session.callId || current.state != CallState.CONNECTING) return@launch
+
+            callNotificationManager.cancelIncomingNotification(session.callId)
             webRtcClient.createAnswer(sdpOffer) { sdp ->
                 scope.launch {
                     callManager.onLocalAnswerReady(session.callId, sdp)
                 }
             }
-        } else {
-            Log.e(TAG, "Cannot create answer: missing remote SDP offer")
-            scope.launch { callManager.onCallFailed(session.callId, "Remote SDP offer is unavailable") }
-            webRtcClient.closePeerConnection(session.callId)
-            audioRouteManager.stopCallAudio()
-            callNotificationManager.cancelIncomingNotification()
-            TorXCallService.stop(context)
-            return@launch
-        }
-        scope.launch {
             val contact = contactDao.getByRelationshipId(session.relationshipId)
-            val peerName = contact?.displayName ?: session.peerIdentityId.take(8)
-            callNotificationManager.showActiveCallNotification(session.callId, peerName, session.type, "Connecting…")
-        }
+            val afterLookup = callManager.activeCall.value
+            if (afterLookup != null && afterLookup.callId == session.callId && afterLookup.state == CallState.CONNECTING) {
+                val peerName = contact?.displayName ?: session.peerIdentityId.take(8)
+                callNotificationManager.showActiveCallNotification(session.callId, peerName, session.type, "Connecting…")
+            }
         }
     }
 
@@ -151,7 +155,7 @@ class CallCoordinator(
 
     override fun onCallConnected(session: CallSession) {
         Log.d(TAG, "onCallConnected")
-        callNotificationManager.cancelIncomingNotification()
+        callNotificationManager.cancelIncomingNotification(session.callId)
         val selectedSpeaker = if (session.hasExplicitAudioRouteSelection) {
             session.isSpeakerOn
         } else {
@@ -170,7 +174,8 @@ class CallCoordinator(
         remoteOffers.remove(session.callId)
         webRtcClient.release()
         audioRouteManager.stopCallAudio()
-        callNotificationManager.cancelAll()
+        callNotificationManager.cancelIncomingNotification(session.callId)
+        callNotificationManager.cancelActiveNotification()
         TorXCallService.stop(context)
     }
 
