@@ -7,16 +7,12 @@ import android.content.pm.PackageManager
 import android.net.Uri
 import android.os.Build
 import android.provider.Settings
-import androidx.core.content.FileProvider
 import java.io.File
 import java.security.MessageDigest
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.withContext
 import kotlin.coroutines.coroutineContext
-
-/** Separate manifest component prevents merging with the existing media provider. */
-class UpdateFileProvider : FileProvider()
 
 object UpdateFiles {
     fun directory(context: Context) = File(context.filesDir, "update-apks").apply { mkdirs() }
@@ -67,11 +63,4 @@ class UpdateInstaller(private val context: Context) {
     fun permissionIntent() = Intent(Settings.ACTION_MANAGE_UNKNOWN_APP_SOURCES,
         Uri.parse("package:${context.packageName}"))
 
-    /** Called only after a fresh verify and an explicit user tap. Android owns final confirmation. */
-    fun installIntent(file: File): Intent = Intent(Intent.ACTION_INSTALL_PACKAGE).apply {
-        data = FileProvider.getUriForFile(context, "${context.packageName}.updates", file)
-        addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
-        putExtra(Intent.EXTRA_RETURN_RESULT, true)
-        clipData = android.content.ClipData.newRawUri("Verified TorX One update", data)
-    }
 }

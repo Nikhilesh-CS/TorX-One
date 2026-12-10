@@ -21,6 +21,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
+import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.torxone.app.BuildConfig
 import com.torxone.app.profile.AppSettingsRepository
@@ -65,27 +66,49 @@ internal fun UpdateScreen(runtime: UpdateRuntime, activity: Activity, onBack: ()
     var cellularConfirmation by rememberSaveable { mutableStateOf(false) }
     var permissionResume by rememberSaveable { mutableStateOf(false) }
     var installAfterPermission by rememberSaveable { mutableStateOf(false) }
-    val installLauncher = rememberLauncherForActivityResult(ActivityResultContracts.StartActivityForResult()) { result ->
-        busy = false
-        feedback = if (result.resultCode == Activity.RESULT_CANCELED) "Installation cancelled. The verified update is still available."
-            else "Android has returned from installation. Your installed version is checked on the next launch."
+    val installStatus by UpdateInstallSession.status.collectAsStateWithLifecycle(
+        minActiveState = Lifecycle.State.RESUMED
+    )
+    val confirmationLauncher = rememberLauncherForActivityResult(
+        ActivityResultContracts.StartActivityForResult()
+    ) { /* PackageInstaller's status callback is authoritative. */ }
+    LaunchedEffect(installStatus) {
+        when (val status = installStatus) {
+            is UpdateInstallStatus.Confirm -> {
+                if (UpdateInstallSession.takeConfirmation(status)) {
+                    try {
+                        confirmationLauncher.launch(status.intent)
+                    } catch (_: Exception) {
+                        UpdateInstallSession.cancel(activity, status.sessionId)
+                    }
+                }
+            }
+            is UpdateInstallStatus.Finished -> {
+                feedback = status.message
+                UpdateInstallSession.clearResult(status)
+            }
+            else -> Unit
+        }
     }
+    val installing = installStatus != UpdateInstallStatus.Idle &&
+        installStatus !is UpdateInstallStatus.Finished
     val launchVerifiedInstall: () -> Unit = {
-        if (!busy) scope.launch {
+        if (!busy && !installing) scope.launch {
             busy = true; feedback = null
             val release = (runtime.state.value as? UpdateState.ReadyToInstall)?.release
             try {
                 if (release == null) throw UpdateFailure("The update is no longer ready. Check for updates again.")
                 val file = UpdateFiles.apk(activity, release.versionCode)
-                installer.verify(file, release) // Rehash immediately before URI grant, including after permission return.
+                installer.verify(file, release)
                 if (!installer.canInstall()) {
                     busy = false; permissionExplanation = true
-                } else installLauncher.launch(installer.installIntent(file))
+                } else UpdateInstallSession.commit(activity.applicationContext, file, release)
             } catch (e: CancellationException) { throw e }
             catch (e: Exception) {
-                busy = false
                 if (e is UpdateFailure) release?.let { runtime.rejectDownloaded(it, e.userMessage) }
                 feedback = (e as? UpdateFailure)?.userMessage ?: "Android couldn't open the installer. Please try again."
+            } finally {
+                busy = false
             }
         }
     }
@@ -137,7 +160,7 @@ internal fun UpdateScreen(runtime: UpdateRuntime, activity: Activity, onBack: ()
             Text("Update checks and downloads use normal HTTPS, not Tor. GitHub can see your network address. No contacts, messages or account identity are sent.",
                 style = MaterialTheme.typography.bodySmall)
             val working = state == UpdateState.Checking || state is UpdateState.Downloading || state == UpdateState.Verifying
-            Button(onClick = { feedback = null; runtime.manualCheck() }, enabled = !working && !busy && state !is UpdateState.ReadyToInstall,
+            Button(onClick = { feedback = null; runtime.manualCheck() }, enabled = !working && !busy && !installing && state !is UpdateState.ReadyToInstall,
                 modifier = Modifier.heightIn(min = 48.dp)) { Text("Check for updates") }
             when (val current = state) {
                 UpdateState.Idle -> Text("Check for the latest stable release.")
@@ -166,7 +189,7 @@ internal fun UpdateScreen(runtime: UpdateRuntime, activity: Activity, onBack: ()
                 UpdateState.Verifying -> { CircularProgressIndicator(); Text("Verifying update…") }
                 is UpdateState.ReadyToInstall -> {
                     Text("Version ${current.release.versionName} is verified and ready to install.")
-                    Button(onClick = launchVerifiedInstall, enabled = !busy) { Text(if (busy) "Opening installer…" else "Install update") }
+                    Button(onClick = launchVerifiedInstall, enabled = !busy && !installing) { Text(if (busy) "Opening installer…" else "Install update") }
                     Text("Android asks you to confirm. Your existing app data stays in place.", style = MaterialTheme.typography.bodySmall)
                 }
             }

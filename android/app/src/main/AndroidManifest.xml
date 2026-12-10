@@ -86,12 +86,9 @@
             android:theme="@style/Theme.TorXOne" />
         <service android:name="androidx.work.impl.foreground.SystemForegroundService"
             android:foregroundServiceType="dataSync" tools:node="merge" />
-        <provider android:name=".updates.UpdateFileProvider"
-            android:authorities="${applicationId}.updates" android:exported="false"
-            android:grantUriPermissions="true">
-            <meta-data android:name="android.support.FILE_PROVIDER_PATHS"
-                android:resource="@xml/update_paths" />
-        </provider>
+        <receiver
+            android:name=".updates.UpdateInstallResultReceiver"
+            android:exported="false" />
 
         <receiver
             android:name=".service.NotificationActionReceiver"
