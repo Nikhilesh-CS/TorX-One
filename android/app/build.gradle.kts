@@ -121,7 +121,7 @@ dependencies {
 
     // â”€â”€ Security / Crypto â”€â”€
     implementation("androidx.security:security-crypto:1.1.0")
-    implementation("org.bouncycastle:bcprov-jdk18on:1.85")
+    implementation("org.bouncycastle:bcprov-jdk18on:1.86")
 
     // â”€â”€ Nearby Connections â”€â”€
     implementation("com.google.android.gms:play-services-nearby:19.3.0")
