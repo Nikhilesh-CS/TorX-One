@@ -44,20 +44,22 @@ fun ContactInfoScreen(
     onChatDeleted: () -> Unit,
     onOpenMedia: () -> Unit,
     modifier: Modifier = Modifier,
-    onToggleVerification: ((Boolean) -> Unit)? = null,
+    safetyBinding: String? = null,
+    onToggleVerification: ((String?) -> Unit)? = null,
     nickname: String? = null,
     onSaveNickname: (suspend (String) -> Unit)? = null,
     onAudioCall: (() -> Unit)? = null,
     onVideoCall: (() -> Unit)? = null,
     onSearch: (() -> Unit)? = null,
     onTheme: (() -> Unit)? = null,
-    onConnection: (() -> Unit)? = null
+    onConnection: (() -> Unit)? = null,
+    onFreshPairing: (() -> Unit)? = null
 ) {
     val coroutineScope = rememberCoroutineScope()
     val actions = rememberUiActionState()
     var showMuteDialog by rememberSaveable { mutableStateOf(false) }
     var showDeleteConfirm by rememberSaveable { mutableStateOf(false) }
-    var showResetSessionConfirm by rememberSaveable { mutableStateOf(false) }
+    var showFreshPairingConfirm by rememberSaveable { mutableStateOf(false) }
     var showSafetyNumberDialog by rememberSaveable { mutableStateOf(false) }
     var showNicknameDialog by rememberSaveable { mutableStateOf(false) }
     var nicknameInput by rememberSaveable { mutableStateOf("") }
@@ -66,15 +68,8 @@ fun ContactInfoScreen(
 
     val isMuted = NotificationPolicy.isConversationMuted(conversation?.mutedUntil)
     val contactName = nickname ?: contact?.displayName ?: conversation?.title ?: "Contact"
-    val isVerified = contact?.verificationState == "VERIFIED"
-    val fingerprint = remember(contact?.signingPublicKey) {
-        val pub = contact?.signingPublicKey
-        if (pub != null && pub.isNotEmpty()) {
-            IdentityCrypto.computeFingerprint(pub)
-        } else {
-            "Not available"
-        }
-    }
+    val isVerified = safetyBinding != null && contact?.verificationState == safetyBinding
+    val fingerprint = safetyBinding?.let(IdentityCrypto::formatSafetyNumber) ?: "Unavailable"
 
     Scaffold(
         topBar = {
@@ -227,14 +222,14 @@ fun ContactInfoScreen(
                     HorizontalDivider(modifier = Modifier.padding(horizontal = 16.dp))
 
                     ListItem(
-                        headlineContent = { Text("Reset secure session") },
+                        headlineContent = { Text("Set up a fresh secure pairing") },
                         supportingContent = {
-                            Text("Clear ratchet state to recover from decryption or sync errors.")
+                            Text("Verify the same contact using a fresh signed invite.")
                         },
                         leadingContent = {
                             Icon(Icons.Default.Refresh, contentDescription = null)
                         },
-                        modifier = Modifier.clickable(enabled = !actions.busy) { showResetSessionConfirm = true }
+                        modifier = Modifier.clickable(enabled = !actions.busy && onFreshPairing != null) { showFreshPairingConfirm = true }
                     )
                 }
             }
@@ -378,28 +373,24 @@ fun ContactInfoScreen(
     }
 
     // Reset Session Confirmation
-    if (showResetSessionConfirm && contact != null) {
+    if (showFreshPairingConfirm && contact != null) {
         AlertDialog(
-            onDismissRequest = { if (!actions.busy) showResetSessionConfirm = false },
-            title = { Text("Reset secure session?") },
-            text = {
-                Column { Text("This replaces the saved secure session. Only use this to recover from repeated decryption or sync errors."); actions.error?.let { Text(it, color = MaterialTheme.colorScheme.error) } }
-            },
+            onDismissRequest = { if (!actions.busy) showFreshPairingConfirm = false },
+            title = { Text("Set up a fresh secure pairing?") },
+            text = { Text("Ask this contact to show a fresh invite QR. Your existing chat history and undelivered messages stay saved. New messages use the new pairing once both phones confirm it.") },
             confirmButton = {
                 TextButton(
                     enabled = !actions.busy,
                     onClick = {
-                        actions.run("Could not update this chat") {
-                            chatService.resetSession(contact.relationshipId)
-                            showResetSessionConfirm = false
-                        }
+                        showFreshPairingConfirm = false
+                        onFreshPairing?.invoke()
                     }
                 ) {
-                    Text("Reset Session", color = MaterialTheme.colorScheme.primary)
+                    Text("Scan contact invite", color = MaterialTheme.colorScheme.primary)
                 }
             },
             dismissButton = {
-                TextButton(onClick = { showResetSessionConfirm = false }) {
+                TextButton(onClick = { showFreshPairingConfirm = false }) {
                     Text("Cancel")
                 }
             }
@@ -425,7 +416,7 @@ fun ContactInfoScreen(
                     verticalArrangement = Arrangement.spacedBy(12.dp)
                 ) {
                     Text(
-                        text = "To verify that messages and calls with ${contact.displayName} are end-to-end encrypted, compare the safety number below with the number on their device.",
+                        text = "Compare this number with ${contact.displayName} in person or over a trusted channel.",
                         style = MaterialTheme.typography.bodyMedium
                     )
 
@@ -445,6 +436,7 @@ fun ContactInfoScreen(
                     }
 
                     OutlinedButton(
+                        enabled = safetyBinding != null,
                         onClick = {
                             val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
                             cm.setPrimaryClip(ClipData.newPlainText("Safety Number", fingerprint))
@@ -460,10 +452,9 @@ fun ContactInfoScreen(
             },
             confirmButton = {
                 Button(
-                    enabled = onToggleVerification != null,
+                    enabled = onToggleVerification != null && safetyBinding != null,
                     onClick = {
-                        val newVerified = !isVerified
-                        onToggleVerification?.invoke(newVerified)
+                        onToggleVerification?.invoke(safetyBinding.takeUnless { isVerified })
                         showSafetyNumberDialog = false
                     }
                 ) {

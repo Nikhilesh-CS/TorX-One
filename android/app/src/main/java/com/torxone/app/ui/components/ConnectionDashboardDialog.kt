@@ -5,7 +5,8 @@ import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.*
-import androidx.compose.runtime.Composable
+import androidx.compose.runtime.*
+import kotlinx.coroutines.launch
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.unit.dp
 import com.torxone.app.ui.connection.ConnectionUxSnapshot
@@ -17,8 +18,12 @@ fun ConnectionDashboardDialog(
     onVerifyIdentity: (() -> Unit)? = null,
     onRetry: (() -> Unit)? = null,
     onToggleSendingPaused: (() -> Unit)? = null,
-    onRetryTor: (() -> Unit)? = null
+    onRetryTor: (() -> Unit)? = null,
+    onRepair: (suspend () -> Unit)? = null
 ) {
+    val scope = rememberCoroutineScope()
+    var repairing by remember { mutableStateOf(false) }
+    var repairStatus by remember { mutableStateOf<String?>(null) }
     AlertDialog(onDismissRequest = onDismiss, title = { Text("Connection") },
         text = {
             Column(Modifier.fillMaxWidth().verticalScroll(rememberScrollState()),
@@ -48,7 +53,24 @@ fun ConnectionDashboardDialog(
                 onToggleSendingPaused?.let { action -> TextButton(onClick = action) {
                     Text(if (snapshot.sendingPaused) "Resume sending" else "Pause sending")
                 } }
-                Text("Retry keeps the same message and encrypted outbox item.", style = MaterialTheme.typography.bodySmall)
+                if (snapshot.repairAvailable && onRepair != null && !snapshot.sendingPaused) {
+                    TextButton(enabled = !repairing, onClick = {
+                        repairing = true
+                        scope.launch {
+                            try {
+                                onRepair()
+                                repairStatus = "Repair requested. The peer must confirm the saved delivery."
+                            } catch (cancelled: kotlinx.coroutines.CancellationException) {
+                                throw cancelled
+                            } catch (error: Exception) {
+                                repairStatus = error.message ?: "Delivery repair could not start."
+                            } finally {
+                                repairing = false
+                            }
+                        }
+                    }) { Text(if (repairing) "Requesting repair…" else "Repair blocked delivery") }
+                    repairStatus?.let { Text(it, style = MaterialTheme.typography.bodySmall) }
+                }
                 snapshot.error?.let { Text(it, color = MaterialTheme.colorScheme.error) }
                 Text("These are current paths, not the transport history of earlier messages.",
                     style = MaterialTheme.typography.bodySmall)

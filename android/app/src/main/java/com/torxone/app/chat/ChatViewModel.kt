@@ -473,7 +473,16 @@ class ChatViewModel(
         }
 
         draftJob?.cancel()
-        _uiState.update { it.copy(isSending = true, error = null) }
+        val previousReply = _uiState.value.replyingTo
+        restoredReplyId = null
+        _uiState.update {
+            it.copy(
+                isSending = true,
+                error = null,
+                composerText = if (it.composerText.trim() == text) "" else it.composerText,
+                replyingTo = null
+            )
+        }
         viewModelScope.launch {
             try {
                 chatService.sendTextMessage(
@@ -484,11 +493,15 @@ class ChatViewModel(
                     text = text,
                     replyToMessageId = replyToId
                 )
-                restoredReplyId = null
-                _uiState.update { if (it.composerText.trim() == text) it.copy(composerText = "", replyingTo = null) else it }
-                persistDraft()
+                persistDraft(0)
             } catch (e: Exception) {
-                _uiState.update { it.copy(error = e.message ?: "Send failed") }
+                _uiState.update {
+                    it.copy(
+                        composerText = if (it.composerText.isEmpty()) text else it.composerText,
+                        replyingTo = it.replyingTo ?: previousReply,
+                        error = e.message ?: "Send failed"
+                    )
+                }
             } finally {
                 _uiState.update { it.copy(isSending = false) }
             }
@@ -538,16 +551,19 @@ class ChatViewModel(
         }
     }
 
-    fun sendImage(fileName: String, bytes: ByteArray, mimeType: String = "image/jpeg", thumbnailBytes: ByteArray? = null) {
-        sendMediaInternal(MediaType.IMAGE, fileName, mimeType, bytes, thumbnailBytes = thumbnailBytes)
+    suspend fun sendAttachment(attachment: com.torxone.app.ui.components.PendingAttachment) {
+        val service = requireNotNull(mediaService) { "Media service unavailable" }
+        val reply = _uiState.value.replyingTo
+        service.sendPickedAttachment(
+            conversationId, relationshipId, localIdentityId, recipientId, attachment.type,
+            requireNotNull(attachment.uri) { "Select the attachment again" }, attachment.name,
+            attachment.mimeType, attachment.messageId, reply?.logicalMessageId
+        )
+        _uiState.update { if (it.replyingTo == reply) it.copy(replyingTo = null) else it }
     }
 
-    fun sendVideo(fileName: String, bytes: ByteArray, mimeType: String = "video/mp4", durationMs: Long? = null, thumbnailBytes: ByteArray? = null) {
-        sendMediaInternal(MediaType.VIDEO, fileName, mimeType, bytes, durationMs = durationMs, thumbnailBytes = thumbnailBytes)
-    }
-
-    fun sendDocument(fileName: String, bytes: ByteArray, mimeType: String = "application/octet-stream") {
-        sendMediaInternal(MediaType.DOCUMENT, fileName, mimeType, bytes)
+    fun discardAttachment(messageId: String) {
+        viewModelScope.launch { mediaService?.discardPickedAttachment(messageId) }
     }
 
     fun sendVoiceNote(bytes: ByteArray, durationMs: Long, waveform: ByteArray? = null) {
@@ -659,11 +675,13 @@ class ChatViewModel(
             return
         }
 
-        val realResult = voiceNoteRecorder?.stopRecording()
-        if (realResult != null) {
-            sendVoiceNote(realResult.audioData, realResult.durationMs, realResult.waveform)
-        } else {
-            _uiState.update { it.copy(error = "Audio recording failed or microphone was unavailable") }
+        viewModelScope.launch {
+            val result = voiceNoteRecorder?.stopRecording()
+            if (result == null) {
+                _uiState.update { it.copy(error = "Audio recording failed or microphone was unavailable") }
+                return@launch
+            }
+            sendVoiceNote(result.audioData, result.durationMs, result.waveform)
         }
     }
 

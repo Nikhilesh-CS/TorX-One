@@ -142,6 +142,23 @@ object IdentityCrypto {
      * Compute safety number / fingerprint string formatted in 4-character blocks.
      * Example: "AB12 CD34 EF56 7890 ..."
      */
+    fun safetyNumberBinding(localSigningKey: ByteArray, remoteSigningKey: ByteArray): String {
+        require(localSigningKey.size == 32 && remoteSigningKey.size == 32)
+        val differing = localSigningKey.indices.firstOrNull { localSigningKey[it] != remoteSigningKey[it] }
+        val localFirst = differing == null ||
+            (localSigningKey[differing].toInt() and 255) < (remoteSigningKey[differing].toInt() and 255)
+        val keys = if (localFirst) listOf(localSigningKey, remoteSigningKey) else listOf(remoteSigningKey, localSigningKey)
+        val digest = MessageDigest.getInstance("SHA-256")
+        digest.update("TorX One pairwise safety number v1".toByteArray(Charsets.UTF_8))
+        for (key in keys) {
+            digest.update(key.size.toByte())
+            digest.update(key)
+        }
+        return "SAFETY_V1:" + digest.digest().joinToString("") { "%02X".format(it) }
+    }
+
+    fun formatSafetyNumber(binding: String): String = binding.removePrefix("SAFETY_V1:").chunked(4).joinToString(" ")
+
     fun computeFingerprint(publicKeyBytes: ByteArray): String {
         val digest = MessageDigest.getInstance("SHA-256").digest(publicKeyBytes)
         val hex = digest.joinToString("") { "%02X".format(it) }

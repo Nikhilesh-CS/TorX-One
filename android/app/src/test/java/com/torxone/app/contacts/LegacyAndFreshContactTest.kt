@@ -225,6 +225,10 @@ class LegacyAndFreshContactTest {
     class FakeOutboxDao : OutboxDao {
         override suspend fun getByDeliveryId(deliveryId: String) = getPending().firstOrNull { it.deliveryId == deliveryId }
         val items = ConcurrentHashMap<String, OutboxEntity>()
+        override suspend fun countAcknowledgments(relationshipId: String): Int = getPending().count {
+            it.relationshipId == relationshipId && it.priority == com.torxone.app.agent.DeliveryPriority.ACK
+        }
+
         override suspend fun getPending(): List<OutboxEntity> = items.values.toList()
         override suspend fun insert(item: OutboxEntity) { items[item.deliveryId] = item }
         override suspend fun updateStatus(deliveryId: String, status: String, now: Long) {

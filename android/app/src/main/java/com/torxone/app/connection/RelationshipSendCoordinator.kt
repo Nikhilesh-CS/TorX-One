@@ -10,8 +10,10 @@ import com.torxone.app.data.dao.OutboxDao
 import androidx.room.withTransaction
 import com.torxone.app.protocol.ProtocolCodec
 import com.torxone.app.protocol.SecureEnvelope
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
+import kotlinx.coroutines.withContext
 import java.util.concurrent.ConcurrentHashMap
 
 /**
@@ -58,9 +60,9 @@ class RelationshipSendCoordinator(
         connection: Connection,
         buildEnvelope: (sequence: Long) -> SecureEnvelope,
         persistDomain: suspend (sequence: Long, envelope: SecureEnvelope, ciphertext: ByteArray) -> T
-    ): SendResult<T> {
+    ): SendResult<T> = withContext(Dispatchers.IO) {
         val mutex = getLock(relationshipId)
-        return mutex.withLock {
+        mutex.withLock {
             // 1. Read current durable sequence from database or connection
             val dbConn = connectionDao?.getByRelationshipId(relationshipId)
             check(connectionDao == null || (dbConn != null && dbConn.state == "ACTIVE" && dbConn.connectionId == connection.connectionId &&
@@ -118,7 +120,8 @@ class RelationshipSendCoordinator(
         persistDomain: suspend (envelope: SecureEnvelope, ciphertext: ByteArray) -> T
     ): T {
         require(envelope.directionSequence == 0L) { "Unsequenced envelope must use sequence zero" }
-        return getLock(relationshipId).withLock {
+        return withContext(Dispatchers.IO) {
+            getLock(relationshipId).withLock {
             val dbConn = connectionDao?.getByRelationshipId(relationshipId)
             check(connectionDao == null || (dbConn != null && dbConn.state == "ACTIVE" && dbConn.connectionId == connection.connectionId &&
                 dbConn.generation == connection.generation)) {
@@ -133,8 +136,9 @@ class RelationshipSendCoordinator(
                     domainResult = persistDomain(envelope, encrypted.serialize())
                 }
             }
-            agent.wake(envelope.logicalMessageId)
-            domainResult ?: throw IllegalStateException("Durable send transaction did not produce a result")
+                agent.wake(envelope.logicalMessageId)
+                domainResult ?: throw IllegalStateException("Durable send transaction did not produce a result")
+            }
         }
     }
 

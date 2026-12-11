@@ -139,6 +139,10 @@ class TorControlReadinessProbeTest {
             }
         })
         assertTrue(probe("250 OK\r\n250-status/bootstrap-phase=NOTICE BOOTSTRAP PROGRESS=100 TAG=done\r\n250 OK\r\n").bootstrapComplete())
+        val partial = probe("250 OK\r\n250-status/bootstrap-phase=NOTICE BOOTSTRAP PROGRESS=45 TAG=loading_descriptors\r\n250 OK\r\n").bootstrapPhase()
+        assertEquals(45, partial?.progress)
+        assertEquals("loading_descriptors", partial?.tag)
+        assertEquals(false, partial?.complete)
         assertFalse(probe("250 OK\r\n250-status/bootstrap-phase=NOTICE BOOTSTRAP PROGRESS=1000 TAG=done\r\n250 OK\r\n").bootstrapComplete())
         assertFalse(probe("515 Authentication failed\r\n").bootstrapComplete())
         assertFalse(probe("250 OK\r\n250-status/bootstrap-phase=NOTICE BOOTSTRAP PROGRESS=100\r\n").bootstrapComplete())

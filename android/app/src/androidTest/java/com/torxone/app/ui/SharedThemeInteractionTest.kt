@@ -33,11 +33,35 @@ class SharedThemeInteractionTest {
             compose.setContent { TorXOneTheme { ChatAppearanceSheet(repository, conversationId = "synthetic", onSharedSave = { selected = it }, onDismiss = { dismissed = true }) } }
             compose.waitUntil(5_000) { compose.onAllNodesWithText("Depth").fetchSemanticsNodes().isNotEmpty() }
             compose.onNodeWithText("Depth").performScrollTo().performClick()
+            compose.onNodeWithText("Share with contact…").performScrollTo().performClick()
+            assertNull(selected)
             compose.onNodeWithText("Apply for both").performClick()
             compose.waitUntil(5_000) { dismissed }
             assertEquals("DEPTH", selected?.preset)
             assertEquals("GRAPHITE", runBlocking { repository.observeDefault().first().preset })
             assertTrue(runBlocking { repository.observeConversation("synthetic", kotlinx.coroutines.flow.flowOf(null)).first().inheritsDefault })
+        } finally { scope.cancel(); file.delete() }
+    }
+    @Test fun applySavesLocallyEvenWhenSharingIsAvailable() {
+        val context = androidx.test.platform.app.InstrumentationRegistry.getInstrumentation().targetContext
+        val file = File(context.cacheDir, "local-theme-${UUID.randomUUID()}.preferences_pb")
+        val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+        val repository = ChatAppearanceRepository(context, PreferenceDataStoreFactory.create(scope = scope, produceFile = { file }))
+        val existing = kotlinx.coroutines.flow.flowOf(ResolvedChatAppearance(ChatAppearance(preset = "OCEAN"), false))
+        var shared = false
+        var dismissed = false
+        try {
+            compose.setContent { TorXOneTheme {
+                ChatAppearanceSheet(repository, conversationId = "synthetic", sharedCurrent = existing,
+                    onSharedSave = { shared = true }, onDismiss = { dismissed = true })
+            } }
+            compose.waitUntil(5_000) { compose.onAllNodesWithText("Depth").fetchSemanticsNodes().isNotEmpty() }
+            compose.onNodeWithText("Depth").performScrollTo().performClick()
+            compose.onNodeWithText("Apply").performClick()
+            compose.waitUntil(5_000) { dismissed }
+            assertFalse(shared)
+            val result = runBlocking { repository.observeConversation("synthetic", kotlinx.coroutines.flow.flowOf(null), existing).first() }
+            assertEquals("DEPTH", result.config.preset)
         } finally { scope.cancel(); file.delete() }
     }
     @Test fun authenticatedThemeChangeHasAnInChatNotice() {

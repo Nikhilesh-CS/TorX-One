@@ -44,13 +44,15 @@ import com.torxone.app.calls.CallHistoryDao
         com.torxone.app.privacy.ExpiredMediaTombstone::class,
         com.torxone.app.privacy.PrivacyFileCleanup::class,
         com.torxone.app.privacy.PendingMediaFile::class,
-        com.torxone.app.scheduling.ScheduledMessageEntity::class
+        com.torxone.app.scheduling.ScheduledMessageEntity::class,
+        com.torxone.app.notifications.IncomingNotification::class
     ],
-    version = 21,
+    version = 22,
     exportSchema = true
 )
 abstract class TorXDatabase : RoomDatabase() {
     abstract fun sharedChatThemeDao(): com.torxone.app.themes.SharedChatThemeDao
+    abstract fun incomingNotificationDao(): com.torxone.app.notifications.IncomingNotificationDao
     abstract fun conversationDao(): ConversationDao
     abstract fun messageDao(): MessageDao
     abstract fun chatTimelineDao(): ChatTimelineDao
@@ -254,6 +256,15 @@ abstract class TorXDatabase : RoomDatabase() {
             override fun migrate(db: androidx.sqlite.db.SupportSQLiteDatabase) = com.torxone.app.themes.SharedThemeSchema.migrate(db)
         }
 
+        val MIGRATION_21_22 = object : androidx.room.migration.Migration(21, 22) {
+            override fun migrate(db: androidx.sqlite.db.SupportSQLiteDatabase) {
+                db.execSQL("ALTER TABLE processed_envelopes ADD COLUMN relationship_id TEXT DEFAULT NULL")
+                db.execSQL("ALTER TABLE processed_envelopes ADD COLUMN application_sequence INTEGER DEFAULT NULL")
+                db.execSQL("ALTER TABLE processed_envelopes ADD COLUMN receipt_requested INTEGER NOT NULL DEFAULT 1")
+                db.execSQL("CREATE TABLE IF NOT EXISTS incoming_notifications (id TEXT NOT NULL PRIMARY KEY, conversationId TEXT NOT NULL, groupInvite INTEGER NOT NULL)")
+            }
+        }
+
         fun getInstance(
             context: Context,
             passphraseProvider: DatabasePassphraseProvider
@@ -271,7 +282,7 @@ abstract class TorXDatabase : RoomDatabase() {
                 context.applicationContext,
                 TorXDatabase::class.java,
                 "torxone.db"
-            ).addMigrations(MIGRATION_6_7, MIGRATION_7_8, MIGRATION_8_9, MIGRATION_9_10, MIGRATION_10_11, MIGRATION_11_12, MIGRATION_12_13, MIGRATION_13_14, MIGRATION_14_15, MIGRATION_15_16, MIGRATION_16_17, MIGRATION_17_18, MIGRATION_18_19, MIGRATION_19_20, MIGRATION_20_21)
+            ).addMigrations(MIGRATION_6_7, MIGRATION_7_8, MIGRATION_8_9, MIGRATION_9_10, MIGRATION_10_11, MIGRATION_11_12, MIGRATION_12_13, MIGRATION_13_14, MIGRATION_14_15, MIGRATION_15_16, MIGRATION_16_17, MIGRATION_17_18, MIGRATION_18_19, MIGRATION_19_20, MIGRATION_20_21, MIGRATION_21_22)
                 .addCallback(object : RoomDatabase.Callback() {
                     override fun onOpen(db: androidx.sqlite.db.SupportSQLiteDatabase) {
                         FeatureSchema.installSearchTriggers(db)

@@ -1,6 +1,7 @@
 package com.torxone.app
 
 import android.os.Bundle
+import androidx.room.withTransaction
 import androidx.activity.compose.BackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.compose.setContent
@@ -172,7 +173,7 @@ fun TorXOneApp() {
     }
     var showAppearanceEditor by remember { mutableStateOf(false) }
     var appearanceConversationId by remember { mutableStateOf<String?>(null) }
-    var appearanceShared by remember { mutableStateOf(false) }
+    var canShareAppearance by remember { mutableStateOf(false) }
     var clearScheduledSource by remember { mutableStateOf<(() -> Unit)?>(null) }
 
     // Ensure identity exists on startup (only when past onboarding)
@@ -242,7 +243,7 @@ fun TorXOneApp() {
         fun updatePresence() {
             val unlocked = resolved && (!settingsState.appLockEnabled || isAppUnlocked)
             app.presenceService.setForeground(unlocked && lifecycleOwner.lifecycle.currentState.isAtLeast(Lifecycle.State.STARTED))
-            app.setTorUserActive(unlocked && lifecycleOwner.lifecycle.currentState.isAtLeast(Lifecycle.State.RESUMED))
+            app.setTorUserActive(unlocked && lifecycleOwner.lifecycle.currentState.isAtLeast(Lifecycle.State.STARTED))
         }
         val presenceObserver = LifecycleEventObserver { _, _ -> updatePresence() }
         lifecycleOwner.lifecycle.addObserver(presenceObserver)
@@ -505,7 +506,8 @@ fun TorXOneApp() {
             val connectionFlow = remember(screen.conversationId) {
                 com.torxone.app.ui.connection.ConnectionUxReader(app.database, app.transportRouter,
                     app.torController.state, app.nearbyTransport, context,
-                    isSendingPaused = { it in app.settingsRepository.pausedConversations.first() }).observe(screen.conversationId)
+                    isSendingPaused = { it in app.settingsRepository.pausedConversations.first() },
+                    localSigningKey = { app.identityRepository.loadIdentity()?.signingPublicKey }).observe(screen.conversationId)
             }
             val connectionSnapshot by connectionFlow.collectAsState(initial = com.torxone.app.ui.connection.ConnectionUxSnapshot())
             val policy by remember(screen.conversationId) {
@@ -514,6 +516,7 @@ fun TorXOneApp() {
             if (showConnection) com.torxone.app.ui.components.ConnectionDashboardDialog(connectionSnapshot,
                 onDismiss = { showConnection = false }, onRetry = { app.agent.triggerImmediateRetry(screen.conversationId) },
                 onRetryTor = { app.torBootstrapManager.retry() },
+                onRepair = { app.peerControl.reconcile(screen.conversationId) },
                 onToggleSendingPaused = { coroutineScope.launch {
                     app.settingsRepository.setConversationSendingPaused(screen.conversationId, !connectionSnapshot.sendingPaused)
                     if (connectionSnapshot.sendingPaused) app.agent.triggerImmediateRetry(screen.conversationId)
@@ -534,9 +537,9 @@ fun TorXOneApp() {
             }.collectAsState(initial = null)
             val chatAppearance = appearance ?: com.torxone.app.data.entity.ConversationAppearanceEntity(screen.conversationId)
             val resolvedAppearance by remember(screen.conversationId) {
-                kotlinx.coroutines.flow.combine(appearanceRepository.observeConversation(screen.conversationId,
-                    app.database.featureDao().observeAppearance(screen.conversationId)),
-                    app.sharedChatThemeService.observe(screen.conversationId)) { local, shared -> shared ?: local }
+                appearanceRepository.observeConversation(screen.conversationId,
+                    app.database.featureDao().observeAppearance(screen.conversationId),
+                    app.sharedChatThemeService.observe(screen.conversationId))
                     .map { it as com.torxone.app.ui.appearance.ResolvedChatAppearance? }
             }.collectAsState(initial = null)
             var entryUnreadMessageId by remember(screen.conversationId) { mutableStateOf<String?>(null) }
@@ -689,7 +692,7 @@ fun TorXOneApp() {
                         chatAppearance = resolvedAppearance?.config,
                         entryUnreadMessageId = entryUnreadMessageId,
                         entryUnreadCount = entryUnreadCount,
-                        onEditAppearance = { appearanceShared = false; appearanceConversationId = screen.conversationId; showAppearanceEditor = true },
+                        onEditAppearance = { canShareAppearance = false; appearanceConversationId = screen.conversationId; showAppearanceEditor = true },
                         initialMessageId = screen.messageId,
                         appearance = chatAppearance,
                         onSaveAppearance = app.productivityService::saveAppearance,
@@ -822,7 +825,7 @@ fun TorXOneApp() {
                             chatAppearance = resolvedAppearance?.config,
                             entryUnreadMessageId = entryUnreadMessageId,
                             entryUnreadCount = entryUnreadCount,
-                            onEditAppearance = { appearanceShared = true; appearanceConversationId = screen.conversationId; showAppearanceEditor = true },
+                            onEditAppearance = { canShareAppearance = true; appearanceConversationId = screen.conversationId; showAppearanceEditor = true },
                             initialMessageId = screen.messageId,
                         appearance = chatAppearance,
                         onSaveAppearance = app.productivityService::saveAppearance,
@@ -985,19 +988,28 @@ fun TorXOneApp() {
                 val flow = remember(screen.conversationId) {
                     com.torxone.app.ui.connection.ConnectionUxReader(app.database, app.transportRouter,
                         app.torController.state, app.nearbyTransport, context,
-                        isSendingPaused = { it in app.settingsRepository.pausedConversations.first() }).observe(screen.conversationId)
+                        isSendingPaused = { it in app.settingsRepository.pausedConversations.first() },
+                    localSigningKey = { app.identityRepository.loadIdentity()?.signingPublicKey }).observe(screen.conversationId)
                 }
                 val snapshot by flow.collectAsState(initial = com.torxone.app.ui.connection.ConnectionUxSnapshot())
                 com.torxone.app.ui.components.ConnectionDashboardDialog(snapshot,
                     onDismiss = { showContactConnection = false },
                     onRetry = { app.agent.triggerImmediateRetry(screen.conversationId) },
                     onRetryTor = { app.torBootstrapManager.retry() },
+                onRepair = { app.peerControl.reconcile(screen.conversationId) },
                     onToggleSendingPaused = { coroutineScope.launch {
                         app.settingsRepository.setConversationSendingPaused(screen.conversationId, !snapshot.sendingPaused)
                         if (snapshot.sendingPaused) app.agent.triggerImmediateRetry(screen.conversationId)
                     } }, onVerifyIdentity = { showContactConnection = false })
             }
 
+            val safetyNumberPeer = contactState.value
+            val safetyBinding by produceState<String?>(null, safetyNumberPeer, app.getLocalIdentityId()) {
+                val remote = safetyNumberPeer?.signingPublicKey
+                val local = kotlinx.coroutines.withContext(Dispatchers.IO) { app.identityRepository.loadIdentity()?.signingPublicKey }
+                value = if (local?.size == 32 && remote?.size == 32 && safetyNumberPeer?.isRemoteIdentityKnown == true)
+                    com.torxone.app.identity.IdentityCrypto.safetyNumberBinding(local, remote) else null
+            }
             com.torxone.app.ui.screens.ContactInfoScreen(
                 contact = contactState.value,
                 conversation = conversationState.value,
@@ -1011,8 +1023,11 @@ fun TorXOneApp() {
                 onAudioCall = if (contactState.value?.isRemoteIdentityKnown == true) ({ placeContactCall(com.torxone.app.calls.CallType.VOICE) }) else null,
                 onVideoCall = if (contactState.value?.isRemoteIdentityKnown == true) ({ placeContactCall(com.torxone.app.calls.CallType.VIDEO) }) else null,
                 onSearch = { navigateTo(Screen.Search(screen.conversationId)) },
-                onTheme = { appearanceShared = true; appearanceConversationId = screen.conversationId; showAppearanceEditor = true },
+                onTheme = { canShareAppearance = true; appearanceConversationId = screen.conversationId; showAppearanceEditor = true },
                 onConnection = { showContactConnection = true },
+                onFreshPairing = safetyNumberPeer?.let { peer ->
+                    { contactsViewModel.startPairingRepair(peer.relationshipId); showInviteDialog = true }
+                },
                 onBackClick = {
                     navigateBack()
                 },
@@ -1020,12 +1035,21 @@ fun TorXOneApp() {
                     screenStack = emptyList()
                     currentScreen = Screen.ConversationList
                 },
-                onToggleVerification = { isVerified ->
-                    val c = contactState.value ?: return@ContactInfoScreen
+                safetyBinding = safetyBinding,
+                onToggleVerification = { confirmedBinding ->
+                    val displayed = safetyNumberPeer ?: return@ContactInfoScreen
                     coroutineScope.launch(Dispatchers.IO) {
-                        app.database.contactDao().upsert(
-                            c.copy(verificationState = if (isVerified) "VERIFIED" else "UNVERIFIED")
-                        )
+                        val local = app.identityRepository.loadIdentity()?.signingPublicKey ?: return@launch
+                        app.database.withTransaction {
+                            val contact = app.database.contactDao().getById(displayed.contactId) ?: return@withTransaction
+                            if (contact.relationshipId != displayed.relationshipId ||
+                                !contact.signingPublicKey.contentEquals(displayed.signingPublicKey) ||
+                                local.size != 32 || contact.signingPublicKey.size != 32) return@withTransaction
+                            val current = com.torxone.app.identity.IdentityCrypto.safetyNumberBinding(local, contact.signingPublicKey)
+                            if (confirmedBinding == null || confirmedBinding == current) {
+                                app.database.contactDao().upsert(contact.copy(verificationState = confirmedBinding ?: "UNVERIFIED"))
+                            }
+                        }
                     }
                 }
             )
@@ -1073,6 +1097,8 @@ fun TorXOneApp() {
             val currentSettingsState by settingsViewModel.uiState.collectAsState()
             val radioState by app.torXRadioManager.state.collectAsState()
             val haLowState by app.haLowGatewayManager.state.collectAsState()
+            val defaultChatAppearance by remember { appearanceRepository.observeDefault() }
+                .collectAsState(initial = com.torxone.app.ui.appearance.ChatAppearance())
 
             SettingsScreen(
                 avatarUri = currentSettingsState.avatarUri,
@@ -1097,12 +1123,13 @@ fun TorXOneApp() {
                 themeSource = currentSettingsState.themeSource,
                 accentId = currentSettingsState.accentId,
                 fontSize = currentSettingsState.fontSize,
+                defaultChatAppearance = defaultChatAppearance,
                 autoDownloadMedia = currentSettingsState.autoDownloadMedia,
                 onBackClick = { navigateBack() },
                 onProfileClick = { navigateTo(Screen.Profile) },
                 onSavedMessages = { navigateTo(Screen.SavedMessages) },
                 onSearchMessages = { navigateTo(Screen.Search(null)) },
-                onChatDefaultsClick = { appearanceShared = false; appearanceConversationId = null; showAppearanceEditor = true },
+                onChatDefaultsClick = { canShareAppearance = false; appearanceConversationId = null; showAppearanceEditor = true },
                 onPrivacyChange = { field, value -> settingsViewModel.setPrivacy(field, value) },
                 onNotificationChange = { field, value -> settingsViewModel.setNotification(field, value) },
                 onSecurityChange = { field, value ->
@@ -1237,12 +1264,12 @@ fun TorXOneApp() {
             appearanceConversationId?.let { app.database.featureDao().observeAppearance(it) }
                 ?: kotlinx.coroutines.flow.flowOf<com.torxone.app.data.entity.ConversationAppearanceEntity?>(null)
         }
-        val sharedFlow = remember(appearanceShared, appearanceConversationId) {
-            if (appearanceShared) app.sharedChatThemeService.observe(requireNotNull(appearanceConversationId)) else null
+        val sharedFlow = remember(canShareAppearance, appearanceConversationId) {
+            if (canShareAppearance) app.sharedChatThemeService.observe(requireNotNull(appearanceConversationId)) else null
         }
         com.torxone.app.ui.components.ChatAppearanceSheet(appearanceRepository,
             conversationId = appearanceConversationId, legacyFlow = legacyFlow, sharedCurrent = sharedFlow,
-            onSharedSave = if (appearanceShared) ({ value -> app.sharedChatThemeService.save(requireNotNull(appearanceConversationId), value) }) else null,
+            onSharedSave = if (canShareAppearance) ({ value -> app.sharedChatThemeService.save(requireNotNull(appearanceConversationId), value) }) else null,
             onDismiss = { showAppearanceEditor = false })
     }
     if (showInviteDialog) {
@@ -1258,6 +1285,7 @@ fun TorXOneApp() {
                 )
             },
             onDismiss = {
+                contactsViewModel.clearPairingRepair()
                 showInviteDialog = false
             }
         )

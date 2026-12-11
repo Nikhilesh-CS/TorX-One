@@ -1,6 +1,8 @@
-TorX-One 0.1.3 (build 17)
+TorX-One 0.1.4 (build 18)
 
-- Restrict answering incoming calls to TorX-One’s call notification and in-app controls. Reject stale and duplicate answers without dismissing an unrelated call notification.
-- Install verified updates through Android’s PackageInstaller. TorX-One still checks the update’s integrity and signing identity, and Android still asks you to confirm installation.
+- Overhaul chat appearance with 8 curated Light/Dark looks (Depth, Minimal, AMOLED, Ocean, Aurora, Forest, Sunset, Paper), independent Depth and Minimal finishes, a full-screen sample conversation preview sharing live chat tokens, expanded bubble/background/typography customization, Android System Photo Picker support, and local on-device crop color extraction.
+- Surface the Default chat theme live preview card directly at the top of Appearance and Chats settings, and respect saved user appearance settings across the app and Material You dynamic colors.
+- Keep encrypted delivery acknowledgments moving independently of slow outbound chat connections, stream photos and attachments from private staging files with retry support, and harden shared-theme local override synchronization.
+- Improve call teardown, outgoing ringback audio, and pairwise safety number / group membership checks.
 
 TorX-One requires Android 8.0 (API 26) or newer.

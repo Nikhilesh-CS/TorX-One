@@ -1,10 +1,14 @@
 package com.torxone.app.ui
 
 import android.graphics.Bitmap
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.height
 import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.mutableStateOf
+import androidx.compose.ui.Modifier
 import androidx.compose.ui.test.*
 import androidx.compose.ui.test.junit4.createAndroidComposeRule
+import androidx.compose.ui.unit.dp
 import androidx.test.ext.junit.runners.AndroidJUnit4
 import com.torxone.app.agent.DeliveryStatus
 import com.torxone.app.chat.MediaUiModel
@@ -78,5 +82,19 @@ class ChatMediaResizeInteractionTest {
         check(runCatching { compose.onNodeWithText("body-40").assertIsDisplayed() }.isFailure)
         compose.onNodeWithContentDescription("Scroll to latest").performClick()
         awaitNewest("body-40")
+    }
+
+    @Test fun oversizedLastMessageDoesNotSpinWhenViewportShrinks() {
+        val chatHeight = mutableStateOf(600.dp)
+        val longTail = (1..24).joinToString("\n") { "Line $it of a very tall trailing message" }
+        val messages = (0..5).map(::text) + text(6).copy(body = longTail)
+        compose.setContent { TorXOneTheme {
+            Box(Modifier.height(chatHeight.value)) { ChatScreen("Test peer", messages, "") }
+        } }
+        compose.waitForIdle()
+        compose.runOnIdle { chatHeight.value = 180.dp }
+        compose.waitForIdle()
+        compose.onNodeWithText("Line 24 of a very tall trailing message", substring = true).assertIsDisplayed()
+        compose.onNodeWithContentDescription("Scroll to latest").assertDoesNotExist()
     }
 }

@@ -29,7 +29,9 @@ data class TransportDestination(
     val conversationId: String? = null,
     val applicationSequence: Long? = null,
     /** Disposable presence/typing events must not enter a durable mailbox. */
-    val ephemeral: Boolean = false
+    val ephemeral: Boolean = false,
+    /** Use independent transport admission for unsequenced receipt traffic. */
+    val deliveryControl: Boolean = false
 )
 
 sealed class TransportResult {

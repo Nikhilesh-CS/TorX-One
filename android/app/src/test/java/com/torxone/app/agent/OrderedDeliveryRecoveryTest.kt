@@ -18,6 +18,44 @@ class OrderedDeliveryRecoveryTest {
         ciphertext = byteArrayOf(sequence.toByte()), queueAuthenticator = ByteArray(32),
         applicationSequence = sequence, createdAt = 0, updatedAt = 0)
 
+    @Test fun receiptDispatchDoesNotWaitForSlowContentForTheSamePeer() = runTest {
+        val contentStarted = CompletableDeferred<Unit>()
+        val releaseContent = CompletableDeferred<Unit>()
+        val receiptSent = CompletableDeferred<Unit>()
+        val backing = EndToEndPipelineTest.InMemoryOutboxStore()
+        val router = TransportRouter().apply {
+            registerTransport(object : Transport {
+                override val type = TransportType.TOR
+                override fun availability() = flowOf(TransportAvailability.Available)
+                override suspend fun send(destination: TransportDestination, payload: ByteArray): TransportResult {
+                    if (destination.deliveryControl) {
+                        receiptSent.complete(Unit)
+                    } else {
+                        contentStarted.complete(Unit)
+                        releaseContent.await()
+                    }
+                    return TransportResult.Accepted(type)
+                }
+            })
+        }
+        val agent = TorXAgent(router, backing, coroutineDispatcher = StandardTestDispatcher(testScheduler),
+            clock = { testScheduler.currentTime })
+        try {
+            agent.start()
+            agent.enqueue(item("bob", 1))
+            runCurrent()
+            assertTrue(contentStarted.isCompleted)
+            agent.enqueue(item("bob", 99).copy(applicationSequence = null, priority = DeliveryPriority.ACK, expectsAck = false))
+            runCurrent()
+            assertTrue("ACK is dispatched while the content stream is still blocked", receiptSent.isCompleted)
+            assertFalse(releaseContent.isCompleted)
+            assertEquals(DeliveryStatus.TRANSMITTING, backing.items["bob-1"]?.status)
+        } finally {
+            agent.stop()
+            runCurrent()
+        }
+    }
+
     @Test fun failedSequencedHeadBlocksLaterMessagesAndSurvivesRecovery() =
         assertTerminalHeadRemainsBlocking(DeliveryStatus.FAILED)
 

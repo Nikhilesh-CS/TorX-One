@@ -5,12 +5,12 @@ import java.util.Base64
 /** Advertise only features with a registered receive path. Absence means unsupported. */
 enum class PeerFeature {
     CHAT_THEME_V1, UNKNOWN_MESSAGE_V1, PROFILE_INLINE_V2, PROFILE_AVATAR_V1, DISAPPEARING_V1,
-    VIEW_ONCE_V1, POLL_V1, EVENT_V1, PIN_MESSAGE_V1, MENTION_V1, GROUP_PERMISSIONS_V1
+    VIEW_ONCE_V1, POLL_V1, EVENT_V1, PIN_MESSAGE_V1, MENTION_V1, GROUP_PERMISSIONS_V1, PEER_CONTROL_V1, GROUP_REJOIN_V1
 }
 
 object PeerCapabilitiesCodec {
     private const val MARKER = "TXCAPS1:"
-    val supported = setOf(PeerFeature.CHAT_THEME_V1, PeerFeature.UNKNOWN_MESSAGE_V1, PeerFeature.PROFILE_INLINE_V2, PeerFeature.DISAPPEARING_V1)
+    val supported = setOf(PeerFeature.CHAT_THEME_V1, PeerFeature.UNKNOWN_MESSAGE_V1, PeerFeature.PROFILE_INLINE_V2, PeerFeature.DISAPPEARING_V1, PeerFeature.PEER_CONTROL_V1, PeerFeature.GROUP_REJOIN_V1)
 
     // PROFILE_UPDATE is understood by old peers. Its first two lines stay unchanged.
     fun encode(name: String, about: String, features: Set<PeerFeature> = supported): ByteArray {

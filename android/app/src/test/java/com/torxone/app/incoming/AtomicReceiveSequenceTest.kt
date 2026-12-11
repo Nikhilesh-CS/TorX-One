@@ -96,6 +96,7 @@ class AtomicReceiveSequenceTest {
         assertFalse("Stale sequence 5 must be rejected", connectionManager.validateRecvSequence(relationshipId, 5L))
 
         // 5. Subsequent valid sequence 12 arrives
+        assertFalse("A later delivery cannot skip sequence 12", connectionManager.validateRecvSequence(relationshipId, 13L))
         assertTrue("Subsequent sequence 12 must be accepted", connectionManager.validateRecvSequence(relationshipId, 12L))
     }
 

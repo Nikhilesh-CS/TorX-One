@@ -135,7 +135,7 @@ class FileRtcClient(
         if (session.relationshipId != connection.relationshipId) return@sendWhenIdle false
         val callId = session.callId
         lastActivity = now
-        val ready = withTimeoutOrNull(8_000) {
+        val ready = withTimeoutOrNull(4_000) {
             manager.activeCall.first { it?.callId != callId || it.state in setOf(CallState.CONNECTED, CallState.FAILED, CallState.ENDED, CallState.BUSY) }
         }
         if (ready?.callId != callId || ready.state != CallState.CONNECTED) {

@@ -1,5 +1,6 @@
 package com.torxone.app.media
 
+import kotlinx.coroutines.runBlocking
 import org.junit.Assert.*
 import org.junit.Test
 import java.io.File
@@ -29,6 +30,42 @@ class MediaFileOwnershipTest {
             assertFalse(storage.deleteOwnedFileConfirmed(outside.path))
             assertTrue(outside.exists())
         } finally { parent.deleteRecursively() }
+    }
+
+    @Test fun retryReusesStagedFileAfterProviderAccessIsLost() = runBlocking {
+        val directory = Files.createTempDirectory("media-draft-retry").toFile()
+        try {
+            val messageId = UUID.randomUUID().toString()
+            val bytes = ByteArray(96 * 1024) { it.toByte() }
+            val beforeRestart = MediaStorage(customBaseDir = directory)
+            val staged = beforeRestart.stageAttachment(messageId) { bytes.inputStream() }
+            val afterRestart = MediaStorage(customBaseDir = directory)
+            val reused = afterRestart.stageAttachment(messageId) { error("Provider grant expired") }
+            assertEquals(staged, reused)
+            assertArrayEquals(bytes, reused.readBytes())
+            afterRestart.discardDraft(messageId)
+            assertFalse(staged.exists())
+        } finally {
+            directory.deleteRecursively()
+        }
+    }
+
+    @Test fun streamedGcmRemainsCompatibleWithExistingMedia() {
+        val key = MediaCrypto.generateMediaKey()
+        val bytes = ByteArray(160 * 1024 + 7) { it.toByte() }
+        val encrypted = java.io.ByteArrayOutputStream()
+        val digest = MediaCrypto.encryptStream(key, bytes.inputStream(), encrypted)
+        val cipher = encrypted.toByteArray()
+        assertEquals(digest, MediaCrypto.sha256Hex(cipher))
+        assertArrayEquals(bytes, MediaCrypto.decrypt(key, cipher))
+
+        val decrypted = java.io.ByteArrayOutputStream()
+        MediaCrypto.decryptStream(key, MediaCrypto.encrypt(key, bytes).inputStream(), decrypted)
+        assertArrayEquals(bytes, decrypted.toByteArray())
+        cipher[cipher.lastIndex] = (cipher.last().toInt() xor 1).toByte()
+        assertThrows(org.bouncycastle.crypto.InvalidCipherTextException::class.java) {
+            MediaCrypto.decryptStream(key, cipher.inputStream(), java.io.ByteArrayOutputStream())
+        }
     }
 
     @Test fun absentOwnedFileIsAnIdempotentSuccessfulCleanup() {

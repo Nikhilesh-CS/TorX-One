@@ -2,6 +2,7 @@ package com.torxone.app.transport.tor
 
 import android.content.*
 import android.os.IBinder
+import android.util.Log
 import androidx.localbroadcastmanager.content.LocalBroadcastManager
 import kotlinx.coroutines.*
 import kotlinx.coroutines.channels.Channel
@@ -30,6 +31,9 @@ class TorController(
     @Volatile private var torReportedOn = false
     @Volatile private var bootstrapComplete = false
     @Volatile private var socksAvailable = false
+    @Volatile private var configuredIpMode: TorIpMode = TorIpMode.DUAL_STACK
+    @Volatile private var lastBootstrapProgress = -1
+    @Volatile private var lastBootstrapTag: String? = null
     private val readinessGate = TorReadinessGate()
     private val recovery = TorRecoveryBudget()
     private val failures = Channel<Long>(Channel.CONFLATED)
@@ -39,6 +43,10 @@ class TorController(
     private var readinessMonitor: Job? = null
     private var supervisor: Job? = null
     @Volatile private var registration: Registration? = null
+
+    companion object {
+        private const val TAG = "TorController"
+    }
 
     private class Registration(val connection: ServiceConnection, val receiver: BroadcastReceiver, var bound: Boolean = false) {
         @Volatile var service: TorService? = null
@@ -88,6 +96,7 @@ class TorController(
                     TorService.STATUS_STARTING -> {
                         invalidateReadiness()
                         _state.value = TorConnectionState.Starting
+                        Log.i(TAG, "TorService status=STARTING")
                     }
                     TorService.STATUS_ON -> {
                         if (readinessGate.ticket() == null) {
@@ -95,6 +104,7 @@ class TorController(
                             monitorReadiness()
                         }
                         torReportedOn = true
+                        Log.i(TAG, "TorService status=ON")
                         updateReady()
                     }
                     TorService.STATUS_STOPPING, TorService.STATUS_OFF -> fail(lifecycle, "Embedded Tor stopped")
@@ -106,18 +116,33 @@ class TorController(
 
     private fun fail(lifecycle: Long, reason: String) {
         if (!desired.get() || !recovery.isCurrent(lifecycle)) return
+        Log.w(TAG, "Tor connection failure")
         invalidateReadiness()
         _state.value = TorConnectionState.Failed(reason)
         failures.trySend(lifecycle)
     }
 
-    private fun updateReady() {
+    private fun updateReady(phase: TorControlReadinessProbe.BootstrapPhase? = null) {
         val socksPort = service?.socksPort ?: 0
         if (torReportedOn && bootstrapComplete && socksAvailable && socksPort > 0 && onionEndpointManager.isListening()) {
             val onion = onionEndpointManager.onionAddress()
-            _state.value = if (onion == null) TorConnectionState.OnionPublishing else TorConnectionState.Ready(socksPort, onion)
+            val nextState = if (onion == null) TorConnectionState.OnionPublishing else TorConnectionState.Ready(socksPort, onion)
+            if (_state.value !is TorConnectionState.Ready && nextState is TorConnectionState.Ready) {
+                Log.i(TAG, "Tor ready")
+            }
+            _state.value = nextState
         } else if (_state.value is TorConnectionState.Ready) {
+            Log.w(TAG, "Tor local readiness lost")
             _state.value = TorConnectionState.Failed("Tor local readiness lost")
+        } else if (phase != null && !phase.complete) {
+            if (phase.progress != lastBootstrapProgress || phase.tag != lastBootstrapTag) {
+                lastBootstrapProgress = phase.progress
+                lastBootstrapTag = phase.tag
+                Log.i(TAG, "Tor bootstrap progress updated")
+            }
+            if (phase.progress in 1..99 && !torReportedOn) {
+                _state.value = TorConnectionState.Bootstrapping(phase.progress)
+            }
         }
     }
 
@@ -127,7 +152,8 @@ class TorController(
         readinessMonitor = monitorScope.launch {
             while (isActive && bound.get() && readinessGate.isCurrent(epoch)) {
                 val activeService = service
-                val bootstrapped = activeService != null && activeService.socksPort > 0 && controlProbe.bootstrapComplete()
+                val phase = if (activeService != null && activeService.socksPort > 0) controlProbe.bootstrapPhase() else null
+                val bootstrapped = phase?.complete == true
                 val socksResponding = bootstrapped && localSocksResponds(activeService!!.socksPort)
                 ensureActive()
                 readinessGate.publish(epoch) {
@@ -135,7 +161,7 @@ class TorController(
                         bootstrapComplete = bootstrapped
                         socksAvailable = socksResponding
                         if (bootstrapped) torReportedOn = true
-                        updateReady()
+                        updateReady(phase)
                     }
                 }
                 delay(if (_state.value is TorConnectionState.Ready) 10_000 else 1_000)
@@ -148,6 +174,8 @@ class TorController(
             torReportedOn = false
             bootstrapComplete = false
             socksAvailable = false
+            lastBootstrapProgress = -1
+            lastBootstrapTag = null
         }
         readinessMonitor?.cancel()
         controlProbe.cancelPending()
@@ -162,6 +190,23 @@ class TorController(
             input.read() == 5 && input.read() == 0
         }
     }.getOrDefault(false)
+
+    /** Recover Tor automatically when network connectivity returns or switches between IPv6-only and IPv4. */
+    fun onNetworkAvailable() {
+        val newMode = TorNetworkProfile.detect(appContext)
+        synchronized(lifecycleGuard) {
+            val currentState = _state.value
+            if (currentState is TorConnectionState.Failed || currentState == TorConnectionState.Stopped) {
+                Log.i(TAG, "Validated network available; retrying Tor")
+                stop()
+                start()
+            } else if (desired.get() && newMode != configuredIpMode) {
+                Log.i(TAG, "Network IP mode changed; restarting Tor")
+                stop()
+                start()
+            }
+        }
+    }
 
     /** Explicit retry preserves identity and queued ciphertext while renewing the repair budget. */
     fun retry(): Boolean = synchronized(lifecycleGuard) {
@@ -179,6 +224,8 @@ class TorController(
     fun start() = synchronized(lifecycleGuard) {
         if (!desired.compareAndSet(false, true)) return@synchronized
         val lifecycle = recovery.start()
+        configuredIpMode = TorNetworkProfile.detect(appContext)
+        Log.i(TAG, "Starting Tor controller")
         _state.value = TorConnectionState.Starting
         supervisor = monitorScope.launch {
             var started = startOwnedService(lifecycle)
@@ -193,9 +240,21 @@ class TorController(
                     recovery.unhealthy(lifecycle)
                     val wait = recovery.nextDelay(lifecycle)
                     if (wait == null) {
-                        if (recovery.isCurrent(lifecycle)) _state.value = TorConnectionState.Failed("Tor recovery budget exhausted; restart Tor to retry")
+                        if (recovery.isCurrent(lifecycle)) {
+                            Log.w(TAG, "Tor recovery budget exhausted; retiring unready service")
+                            invalidateReadiness()
+                            serviceActions.withLock { retireService() }
+                            synchronized(lifecycleGuard) {
+                                if (recovery.isCurrent(lifecycle)) {
+                                    desired.set(false)
+                                    recovery.stop()
+                                    _state.value = TorConnectionState.Failed("Tor recovery budget exhausted; restart Tor to retry")
+                                }
+                            }
+                        }
                         break
                     }
+                    Log.w(TAG, "Tor unready/failed; scheduling retry")
                     delay(wait)
                     if (!recovery.isCurrent(lifecycle)) break
                     started = startOwnedService(lifecycle)
@@ -216,9 +275,11 @@ class TorController(
             torrc.parentFile?.mkdirs()
             val controlSocket = File(torrc.parentFile, "data/ControlSocket")
             if (controlSocket.exists()) check(controlSocket.delete()) { "Stale Tor control socket cannot be removed" }
+            val ipMode = TorNetworkProfile.detect(appContext)
+            configuredIpMode = ipMode
             // Preserve Tor data and onion identity. The pinned library uses this private,
             // empty-credential control socket; no TCP control listener is exposed.
-            torrc.writeText((onionEndpointManager.torrcLines() + "CookieAuthentication 0").joinToString("\n", postfix = "\n"))
+            torrc.writeText((onionEndpointManager.torrcLines() + TorNetworkProfile.torrcOptions(ipMode)).joinToString("\n", postfix = "\n"))
             withContext(Dispatchers.Main.immediate) {
                 if (!desired.get() || !recovery.isCurrent(lifecycle)) return@withContext false
                 val binding = bindingGeneration.incrementAndGet()

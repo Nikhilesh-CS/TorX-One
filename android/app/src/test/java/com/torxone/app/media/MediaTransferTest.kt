@@ -268,6 +268,10 @@ class MediaTransferTest {
         private val insertOrder = ConcurrentHashMap<String, Long>()
         val items = ConcurrentHashMap<String, OutboxEntity>()
 
+        override suspend fun countAcknowledgments(relationshipId: String): Int = getPending().count {
+            it.relationshipId == relationshipId && it.priority == com.torxone.app.agent.DeliveryPriority.ACK
+        }
+
         override suspend fun getPending(): List<OutboxEntity> {
             val nowTime = System.currentTimeMillis()
             return items.values

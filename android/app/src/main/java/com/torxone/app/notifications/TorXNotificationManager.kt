@@ -118,6 +118,44 @@ class TorXNotificationManager(
         refreshConversationNotification(conversationId)
     }
 
+    suspend fun showCommittedMessage(messageId: String) {
+        val message = messageDao.getById(messageId) ?: return
+        if (message.direction != MessageDirection.INCOMING || message.status == "READ" ||
+            message.deletedAt != null || com.torxone.app.privacy.DisappearingPolicy.expired(message.expiresAt, System.currentTimeMillis())) return
+        handleIncomingTextMessage(message.conversationId, messageId, message.senderId,
+            message.body.orEmpty(), message.createdAt)
+    }
+
+    suspend fun showGroupInvitation(conversationId: String, inviteId: String) {
+        val conversation = conversationDao.getById(conversationId) ?: return
+        if (conversation.type != com.torxone.app.data.entity.ConversationType.GROUP ||
+            appVisibilityTracker.isForeground() ||
+            NotificationPolicy.isConversationMuted(conversation.mutedUntil) ||
+            appSettingsRepository?.notificationsEnabled?.first() == false ||
+            !notificationManager.areNotificationsEnabled()) return
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
+            ContextCompat.checkSelfPermission(context, android.Manifest.permission.POST_NOTIFICATIONS) !=
+            android.content.pm.PackageManager.PERMISSION_GRANTED) return
+        val mode = appSettingsRepository?.notificationPreviewMode?.first() ?: privacyModeProvider().name
+        val intent = Intent(context, MainActivity::class.java).apply {
+            flags = Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TOP
+            data = android.net.Uri.Builder().scheme("torx-one").authority("group-invitation").appendPath(inviteId).build()
+            putExtra("conversationId", conversationId)
+        }
+        val pending = PendingIntent.getActivity(context, 0, intent,
+            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE)
+        val notification = NotificationCompat.Builder(context, NotificationPolicy.CHANNEL_MESSAGES)
+            .setSmallIcon(com.torxone.app.R.drawable.ic_notification_torx)
+            .setContentTitle(if (mode == NotificationPrivacyMode.HIDDEN.name) "TorX One" else conversation.title)
+            .setContentText(if (mode == NotificationPrivacyMode.HIDDEN.name) "New notification" else "You were added to a group")
+            .setVisibility(if (mode == NotificationPrivacyMode.HIDDEN.name) NotificationCompat.VISIBILITY_SECRET else NotificationCompat.VISIBILITY_PRIVATE)
+            .setOnlyAlertOnce(true)
+            .setAutoCancel(true)
+            .setContentIntent(pending)
+            .build()
+        notificationManager.notify("group-invitation:$inviteId", 0, notification)
+    }
+
     /**
      * Refresh or create conversation notification using Room database as source of truth.
      */
@@ -297,6 +335,7 @@ class TorXNotificationManager(
                 .setContentTitle(displayTitle)
                 .setContentText(displayText)
                 .setStyle(messagingStyle)
+                .setOnlyAlertOnce(true)
                 .setContentIntent(openPendingIntent)
                 .setAutoCancel(true)
                 .setVisibility(lockscreenVisibility)

@@ -460,6 +460,46 @@ class CallStateMachineTest {
         assertEquals(firstConnectedAt, callManager.activeCall.value!!.connectedAt)
     }
 
+    @Test
+    fun `terminated call rejects late restart offer and echoes CALL_END`() = runTest {
+        var inBandHangup = false
+        callManager.callEventListener = object : CallEventListener by fakeListener {
+            override fun onLocalHangup(session: CallSession): Boolean {
+                inBandHangup = true
+                return true
+            }
+        }
+        val session = callManager.startOutgoingCall("c1", "r1", "bob", CallType.VOICE)!!
+        callManager.onLocalOfferReady(session.callId, "offer")
+        callManager.onRemoteAnswer(session.callId, "answer")
+        callManager.onIceConnected(session.callId)
+
+        callManager.hangUp(session.callId)
+        assertTrue(inBandHangup)
+        assertTrue(fakeSignaling.sentEnd)
+
+        fakeSignaling.sentEnd = false
+        fakeListener.incomingCallReceived = false
+        val accepted = callManager.onIncomingOffer(session.callId, "c1", "r1", "bob", CallType.VOICE, "restart-offer")
+        assertFalse(accepted)
+        assertFalse(fakeListener.incomingCallReceived)
+        assertTrue(fakeSignaling.sentEnd)
+    }
+
+    @Test
+    fun `remote end cuts a reconnecting call immediately`() = runTest {
+        val session = callManager.startOutgoingCall("c1", "r1", "bob", CallType.VOICE)!!
+        callManager.onLocalOfferReady(session.callId, "offer")
+        callManager.onRemoteAnswer(session.callId, "answer")
+        callManager.onIceConnected(session.callId)
+        callManager.onIceDisconnected(session.callId)
+        assertEquals(CallState.RECONNECTING, callManager.activeCall.value!!.state)
+
+        callManager.onRemoteEnd(session.callId, CallEndReason.REMOTE_HANGUP)
+        assertEquals(CallState.ENDED, callManager.activeCall.value!!.state)
+        assertTrue(fakeListener.callEndedReceived)
+    }
+
     // ─── Fakes ───────────────────────────────────────────────────────────
 
     class FakeCallSignaling : CallSignaling {

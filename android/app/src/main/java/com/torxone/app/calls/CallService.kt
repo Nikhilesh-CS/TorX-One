@@ -227,6 +227,11 @@ open class CallService(
             envelope = envelope
         ) { committedEnvelope, ciphertext ->
             val now = System.currentTimeMillis()
+            val requiresAck = messageType !in setOf(
+                MessageType.CALL_ICE_CANDIDATE,
+                MessageType.CALL_RINGING,
+                MessageType.CALL_CONNECTED
+            )
             outboxDao.insert(OutboxEntity(
                 deliveryId = UUID.randomUUID().toString(),
                 logicalMessageId = committedEnvelope.logicalMessageId,
@@ -236,11 +241,11 @@ open class CallService(
                 ciphertext = ciphertext,
                 queueAuthenticator = connection.sendAuth,
                 status = DeliveryStatus.QUEUED.name,
-                priority = DeliveryPriority.HIGH,
+                priority = DeliveryPriority.CONTROL,
                 nextAttemptAt = now,
                 createdAt = now,
                 updatedAt = now,
-                expectsAck = true,
+                expectsAck = requiresAck,
                 relationshipId = connection.relationshipId
             ))
         }

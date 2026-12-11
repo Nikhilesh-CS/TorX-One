@@ -11,6 +11,7 @@ import com.torxone.app.media.*
 import com.torxone.app.protocol.*
 import com.torxone.app.ui.appearance.*
 import kotlinx.coroutines.*
+import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
@@ -25,10 +26,12 @@ class SharedChatThemeService(private val context: Context, private val db: TorXD
     private val connections: ConnectionManager, private val coordinator: RelationshipSendCoordinator,
     private val media: MediaService, private val chatReceiver: ChatReceiver,
     private val identity: () -> String?, private val accent: suspend () -> String,
-    private val canChange: suspend () -> Boolean = { true }) {
+    private val canChange: suspend () -> Boolean = { true },
+    private val onRemoteThemeApplied: (suspend (String) -> Unit)? = null) {
     private val assets = WallpaperAssetStorage(context)
     private val mediaStorage = MediaStorage(context)
     private val locks = ConcurrentHashMap<String, Mutex>()
+    private val wakeSignal = Channel<Unit>(Channel.CONFLATED)
     private var worker: Job? = null
     private val dao get() = db.sharedChatThemeDao()
 
@@ -37,7 +40,7 @@ class SharedChatThemeService(private val context: Context, private val db: TorXD
         ResolvedChatAppearance(config.copy(wallpaperAssetId = it.localWallpaperAssetId), false, it.wallpaperRejected)
     } }
 
-    suspend fun save(conversationId: String, chosen: ChatAppearance) =
+    suspend fun save(conversationId: String, chosen: ChatAppearance) = withContext(Dispatchers.IO) {
         locks.computeIfAbsent(conversationId) { Mutex() }.withLock {
             check(canChange()) { "Unlock TorX to change the shared theme" }
             require(db.conversationDao().getById(conversationId)?.type == ConversationType.DIRECT) { "Shared themes require a direct chat" }
@@ -48,7 +51,7 @@ class SharedChatThemeService(private val context: Context, private val db: TorXD
             val sender = requireNotNull(identity()) { "Unlock your identity first" }
             val connection = requireNotNull(connections.getConnectionByRelationship(contact.relationshipId)) { "Secure connection unavailable" }
             val base = chosen.normalized()
-            val safe = base.copy(accentId = base.effectiveAccentId ?: accent())
+            val safe = base.copy(accentId = base.effectiveAccentId ?: accent(), photoAccentId = null)
             val event = UUID.randomUUID().toString()
             val assetMessage = if (safe.wallpaperType == "PHOTO") UUID.randomUUID().toString() else null
             val assetFile = if (assetMessage != null) requireNotNull(assets.resolve(safe.wallpaperAssetId)) { "Choose the wallpaper photo again" } else null
@@ -81,11 +84,22 @@ class SharedChatThemeService(private val context: Context, private val db: TorXD
                     db.conversationDao().unarchive(conversationId)
                     Unit
                 })
+            wakeSignal.trySend(Unit)
         }
+    }
 
     private val receiver = SharedThemeReceiver(db, chatReceiver)
     suspend fun receive(connection: Connection, envelope: SecureEnvelope): String? = receiver.receive(connection, envelope)
-    suspend fun afterCommit(messageId: String) = receiver.afterCommit(messageId)
+    suspend fun afterCommit(messageId: String) {
+        receiver.afterCommit(messageId)
+        val conversationId = db.messageDao().getById(messageId)?.conversationId
+        if (conversationId != null) {
+            try { onRemoteThemeApplied?.invoke(conversationId) }
+            catch (cancelled: CancellationException) { throw cancelled }
+            catch (_: Exception) {}
+        }
+        wakeSignal.trySend(Unit)
+    }
 
     /** Durable row is also the wallpaper intent: process death cannot lose an accepted photo upload. */
     fun start(scope: CoroutineScope) {
@@ -113,7 +127,7 @@ class SharedChatThemeService(private val context: Context, private val db: TorXD
                     }
                 } catch (cancelled: CancellationException) { throw cancelled }
                 catch (_: Exception) { after = null }
-                delay(5_000)
+                withTimeoutOrNull(5_000) { wakeSignal.receive() }
             }
         }
     }

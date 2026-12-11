@@ -73,7 +73,9 @@ class IncomingDispatcher(
     private val profileAvatarContext: android.content.Context? = null,
     private val featureDao: com.torxone.app.data.dao.FeatureDao? = null,
     private val securityPolicyService: com.torxone.app.privacy.SecurityPolicyService? = null,
-    private val sharedChatThemeService: com.torxone.app.themes.SharedChatThemeService? = null
+    private val sharedChatThemeService: com.torxone.app.themes.SharedChatThemeService? = null,
+    private val incomingNotifications: com.torxone.app.notifications.IncomingNotificationQueue? = null,
+    private val peerControl: com.torxone.app.connection.PeerControlService? = null
 ) {
     companion object {
         private const val TAG = "IncomingDispatcher"
@@ -252,7 +254,7 @@ class IncomingDispatcher(
                                 relationshipId = responderResult.relationship.relationshipId,
                                 displayName = bootstrapPayload.initiatorDisplayName,
                                 signingPublicKey = bootstrapPayload.initiatorSigningPublicKey,
-                                verificationState = "VERIFIED",
+                                verificationState = "UNVERIFIED",
                                 conversationId = responderResult.relationship.relationshipId,
                                 remoteIdentityId = bootstrapPayload.initiatorIdentityId
                             )
@@ -379,7 +381,11 @@ class IncomingDispatcher(
         // Stage 5: Dedupe transport envelope
         val existingProcessed = processedEnvelopeDao.getByEnvelopeId(opaqueEnvelope.envelopeId)
         if (existingProcessed != null) {
+            if (existingProcessed.relationshipId != null &&
+                existingProcessed.relationshipId != connection.relationshipId) return false
+            if (!existingProcessed.receiptRequested) return true
             Log.w(TAG, "[STAGE 5] Duplicate authenticated envelope; re-sending ACK")
+            agent.onAuthenticatedPeerActivity(connection.relationshipId)
             // Re-send ACK with original logical message ID
             return sendAck(connection, existingProcessed.logicalMessageId, opaqueEnvelope.envelopeId)
         }
@@ -405,6 +411,7 @@ class IncomingDispatcher(
         var acceptedReceipt: DeliveryReceiptHandler.CommittedAck? = null
         var acceptedReadReceiptId: String? = null
         var acceptedThemeNoticeId: String? = null
+        var authenticatedControl: com.torxone.app.connection.PeerControl? = null
         var requiresSequence = false
         var reservedSequence: Long? = null
 
@@ -454,7 +461,8 @@ class IncomingDispatcher(
 
                 // Stage 8c: Validate directional sequence requirements (read current sequence, validate incoming > current, DO NOT mutate memory or DB yet)
                 requiresSequence = secureEnvelope.messageType.requiresApplicationSequence() ||
-                    (secureEnvelope.messageType == MessageType.UNKNOWN && secureEnvelope.directionSequence > 0)
+                    (secureEnvelope.messageType in setOf(MessageType.UNKNOWN, MessageType.FILE_ACCEPT) &&
+                        secureEnvelope.directionSequence > 0)
                 if (requiresSequence) {
                     if (secureEnvelope.directionSequence <= 0) {
                         throw IllegalStateException("Message type ${secureEnvelope.messageType} requires positive directional sequence, got ${secureEnvelope.directionSequence}")
@@ -485,6 +493,11 @@ class IncomingDispatcher(
                             if (member == null || member.state != com.torxone.app.data.entity.GroupMemberState.ACTIVE.name) {
                                 throw IllegalStateException("Sender ${secureEnvelope.senderIdentity} is not an active member of group ${gMeta.groupId}")
                             }
+                            val localMember = groupMemberDao.getMember(gMeta.groupId, localId)
+                            if (localMember?.let { it.state != com.torxone.app.data.entity.GroupMemberState.ACTIVE.name ||
+                                    gMeta.groupEpoch < it.joinedEpoch } == true) {
+                                throw IllegalStateException("Group traffic is outside local membership")
+                            }
                             if (gMeta.groupEpoch < member.joinedEpoch) {
                                 throw IllegalStateException("Group message epoch ${gMeta.groupEpoch} precedes member joined epoch ${member.joinedEpoch}")
                             }
@@ -502,7 +515,7 @@ class IncomingDispatcher(
                     // Dispatch to feature handler
                     when (secureEnvelope.messageType) {
                         MessageType.TEXT -> {
-                            val ok = chatReceiver.receiveTextMessage(connection, secureEnvelope)
+                            val ok = chatReceiver.receiveTextMessage(connection, secureEnvelope, notify = false)
                             if (!ok) throw IllegalStateException("Text message receiver returned failure")
                         }
                         MessageType.DELIVERY_ACK -> {
@@ -583,6 +596,10 @@ class IncomingDispatcher(
                             // Defer responses until this actor has completed its crypto commit.
                             // RINGING/BUSY/ICE can encrypt through this same relationship.
                         }
+                        MessageType.PEER_CONTROL -> {
+                            require(secureEnvelope.directionSequence == 0L && secureEnvelope.conversationId.isEmpty())
+                            authenticatedControl = com.torxone.app.connection.PeerControlCodec.decode(secureEnvelope.payload)
+                        }
                         MessageType.PROFILE_UPDATE -> {
                             if (contactDao == null || conversationDao == null) throw IllegalStateException("Profile update dependencies unavailable")
                             handleProfileUpdate(connection, secureEnvelope)
@@ -595,9 +612,17 @@ class IncomingDispatcher(
                                     messageType = MessageType.UNKNOWN,
                                     payload = "This message requires a newer TorX version".toByteArray(),
                                     replyToMessageId = null
-                                )), "Unsupported message")
+                                ), notify = false), "Unsupported message")
                             }
                         }
+                    }
+
+                    val isInvite = secureEnvelope.messageType in setOf(MessageType.GROUP_CREATE, MessageType.GROUP_MEMBER_INVITE)
+                    if (isInvite || secureEnvelope.messageType == MessageType.TEXT ||
+                        (secureEnvelope.messageType == MessageType.UNKNOWN && secureEnvelope.conversationId.isNotBlank())) {
+                        incomingNotifications?.enqueue(com.torxone.app.notifications.IncomingNotification(
+                            secureEnvelope.logicalMessageId, if (isInvite) secureEnvelope.conversationId else "", isInvite
+                        ))
                     }
 
                     // 3. Commit deduplication record
@@ -605,7 +630,10 @@ class IncomingDispatcher(
                         ProcessedEnvelopeEntity(
                             envelopeId = opaqueEnvelope.envelopeId,
                             logicalMessageId = secureEnvelope.logicalMessageId,
-                            processedAt = now
+                            processedAt = now,
+                            relationshipId = connection.relationshipId,
+                            applicationSequence = secureEnvelope.directionSequence.takeIf { requiresSequence },
+                            receiptRequested = secureEnvelope.messageType !in setOf(MessageType.DELIVERY_ACK, MessageType.PEER_CONTROL)
                         )
                     )
                 }
@@ -638,10 +666,26 @@ class IncomingDispatcher(
                 delivery = committedAck.originalEnvelopeId, state = "ACK_COMMITTED")
         }
         acceptedReadReceiptId?.let { deliveryReceiptHandler.afterReadCommit(it) }
+        incomingNotifications?.scheduleDrain()
         acceptedThemeNoticeId?.let { id ->
             try { sharedChatThemeService?.afterCommit(id) }
             catch (cancelled: kotlinx.coroutines.CancellationException) { throw cancelled }
             catch (_: Exception) { android.util.Log.w(TAG, "Theme notice notification deferred") }
+        }
+        if (env?.messageType == MessageType.PEER_CONTROL) {
+            when (val control = authenticatedControl) {
+                is com.torxone.app.connection.PeerControl.ReceiptRequest -> {
+                    val original = processedEnvelopeDao.getByEnvelopeId(control.deliveryId)
+                    if (original?.relationshipId == connection.relationshipId &&
+                        original.logicalMessageId == control.messageId && original.applicationSequence == control.sequence) {
+                        return sendAck(connection, control.messageId, control.deliveryId, env.senderIdentity)
+                    }
+                }
+                is com.torxone.app.connection.PeerControl.MeshCheck -> peerControl?.receiveMeshCheck(connection, env.senderIdentity, control)
+                is com.torxone.app.connection.PeerControl.MeshResult -> peerControl?.receiveMeshResult(connection, control)
+                null -> Unit
+            }
+            return true
         }
         if (env != null && env.messageType.name.startsWith("CALL_")) {
             callHandler?.handleCallSignal(connection, env)
@@ -712,26 +756,36 @@ class IncomingDispatcher(
             val ackBytes = ProtocolCodec.encodeSecureEnvelope(ackEnvelope)
             val aad = "torx-aad-v1:${connection.generation}:${connection.sendQueueId}".toByteArray(Charsets.UTF_8)
 
-            val encryptedAck = sessionCrypto.encrypt(connection.relationshipId, ackBytes, aad)
-            val opaqueAck = encryptedAck.serialize()
-
-            val deliveryItem = DeliveryItem(
-                deliveryId = UUID.randomUUID().toString(),
-                logicalMessageId = ackEnvelope.logicalMessageId,
-                conversationId = "",
-                connectionId = connection.connectionId,
-                queueAddress = connection.sendQueueId,
-                ciphertext = opaqueAck,
-                queueAuthenticator = connection.sendAuth,
-                status = DeliveryStatus.QUEUED,
-                priority = DeliveryPriority.HIGH,
-                expectsAck = false,
-                relationshipId = connection.relationshipId
-            )
-
-            Log.d(TAG, "[ACK] Enqueueing authenticated delivery ACK")
-            agent.enqueue(deliveryItem)
-            com.torxone.app.transport.DeliveryDiagnostics.event("ack_enqueued", connection.relationshipId, delivery = originalEnvelopeId)
+            val store = sessionStore
+                ?: (sessionCrypto as? com.torxone.app.crypto.DoubleRatchetSessionCrypto)?.sessionStore
+                ?: error("Acknowledgments require a transactional session store")
+            val deliveryId = UUID.nameUUIDFromBytes(
+                "torx-ack-v1:${connection.relationshipId}:${connection.generation}:$originalEnvelopeId"
+                    .toByteArray(Charsets.UTF_8)
+            ).toString()
+            com.torxone.app.transport.DeliveryDiagnostics.event("ack_encrypt", connection.relationshipId,
+                delivery = originalEnvelopeId)
+            sessionCrypto.encryptAndCommit(connection.relationshipId, ackBytes, aad) { encrypted, updatedState ->
+                transactionRunner {
+                    agent.persistAcknowledgment(deliveryId, connection.relationshipId, build = {
+                        DeliveryItem(
+                            deliveryId = deliveryId,
+                            logicalMessageId = ackEnvelope.logicalMessageId,
+                            conversationId = "",
+                            connectionId = connection.connectionId,
+                            queueAddress = connection.sendQueueId,
+                            ciphertext = encrypted.serialize(),
+                            queueAuthenticator = connection.sendAuth,
+                            priority = DeliveryPriority.ACK,
+                            expectsAck = false,
+                            relationshipId = connection.relationshipId
+                        )
+                    }, saveRatchet = { store.saveSession(updatedState) })
+                }
+            }
+            agent.wake()
+            com.torxone.app.transport.DeliveryDiagnostics.event("ack_enqueued", connection.relationshipId,
+                delivery = originalEnvelopeId)
             return true
         } catch (e: Exception) {
             if (e is kotlinx.coroutines.CancellationException) throw e

@@ -162,6 +162,7 @@ enum class MessageType {
 
     // Presence
     PRESENCE_UPDATE,
+    PEER_CONTROL,
     UNKNOWN
 }
 
@@ -218,5 +219,6 @@ fun MessageType.requiresApplicationSequence(): Boolean = when (this) {
     MessageType.CONNECTION_ROTATE,
     MessageType.QUEUE_ROTATE,
     MessageType.PRESENCE_UPDATE,
+    MessageType.PEER_CONTROL,
     MessageType.UNKNOWN -> false
 }

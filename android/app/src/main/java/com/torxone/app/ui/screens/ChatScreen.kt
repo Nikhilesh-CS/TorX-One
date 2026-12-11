@@ -25,6 +25,7 @@ import androidx.compose.foundation.gestures.draggable
 import androidx.compose.foundation.gestures.rememberDraggableState
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.LazyListState
 import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.core.spring
@@ -48,12 +49,16 @@ import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.runtime.saveable.rememberSaveable
 import com.torxone.app.ui.theme.*
+import com.torxone.app.ui.appearance.ChatAppearance
+import com.torxone.app.ui.appearance.ChatBubblePalette
+import com.torxone.app.ui.appearance.ChatPalette
+import com.torxone.app.ui.appearance.chatBubbleShape
+import com.torxone.app.ui.appearance.readableOn
+import com.torxone.app.ui.appearance.rememberChatPalette
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
-import androidx.compose.ui.graphics.lerp
 import androidx.compose.ui.graphics.Color
-import androidx.compose.ui.graphics.luminance
 import com.torxone.app.media.VoiceNoteHelper
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.platform.LocalClipboardManager
@@ -182,9 +187,8 @@ fun ChatScreen(
         uiError = uiState.error ?: localPermissionError,
         onDismissUiError = { localPermissionError = null; viewModel.clearError() },
         isSending = uiState.isSending,
-        onSendImage = { name, bytes, mime -> viewModel.sendImage(name, bytes, mime) },
-        onSendVideo = { name, bytes, mime -> viewModel.sendImage(name, bytes, mime) },
-        onSendDocument = { name, bytes, mime -> viewModel.sendDocument(name, bytes, mime) },
+        onSendAttachment = viewModel::sendAttachment,
+        onDiscardAttachment = viewModel::discardAttachment,
         onDownloadMedia = viewModel::downloadMedia,
         onCancelMediaTransfer = viewModel::cancelMediaTransfer,
         onPauseMediaTransfer = viewModel::pauseMediaTransfer,
@@ -349,9 +353,8 @@ fun ChatScreen(
         },
         onCancelVoiceRecording = viewModel::cancelVoiceRecording,
         onFinishVoiceRecording = viewModel::finishVoiceRecording,
-        onSendImage = { name, bytes, mime -> viewModel.sendImage(name, bytes, mime) },
-        onSendVideo = { name, bytes, mime -> viewModel.sendVideo(name, bytes, mime) },
-        onSendDocument = { name, bytes, mime -> viewModel.sendDocument(name, bytes, mime) },
+        onSendAttachment = viewModel::sendAttachment,
+        onDiscardAttachment = viewModel::discardAttachment,
         onDownloadMedia = viewModel::downloadMedia,
         onCancelMediaTransfer = viewModel::cancelMediaTransfer,
         onPauseMediaTransfer = viewModel::pauseMediaTransfer,
@@ -413,9 +416,8 @@ fun ChatScreen(
     onStartVoiceRecording: () -> Unit = {},
     onCancelVoiceRecording: () -> Unit = {},
     onFinishVoiceRecording: () -> Unit = {},
-    onSendImage: (String, ByteArray, String) -> Unit = { _, _, _ -> },
-    onSendVideo: (String, ByteArray, String) -> Unit = { _, _, _ -> },
-    onSendDocument: (String, ByteArray, String) -> Unit = { _, _, _ -> },
+    onSendAttachment: suspend (PendingAttachment) -> Unit = { error("Attachment sending is unavailable") },
+    onDiscardAttachment: (String) -> Unit = {},
     onCancelMediaTransfer: ((String) -> Unit)? = null,
     onPauseMediaTransfer: ((String) -> Unit)? = null,
     onResumeMediaTransfer: ((String) -> Unit)? = null,
@@ -480,17 +482,26 @@ fun ChatScreen(
     var pendingAttachment by rememberSaveable(stateSaver = PendingAttachmentSaver) { mutableStateOf<PendingAttachment?>(null) }
     var cameraCaptureUri by rememberSaveable { mutableStateOf<String?>(null) }
     fun discardCapture(attachment: PendingAttachment?) {
-        if (attachment?.isCameraCapture == true) com.torxone.app.media.CameraCaptureStorage.discard(context, attachment.uri)
+        if (attachment?.isCameraCapture == true) coroutineScope.launch(kotlinx.coroutines.Dispatchers.IO) {
+            com.torxone.app.media.CameraCaptureStorage.discard(context, attachment.uri)
+        }
     }
     var preparingAttachment by remember { mutableStateOf(false) }
     var attachmentError by remember { mutableStateOf<String?>(null) }
     var permissionError by remember { mutableStateOf<String?>(null) }
     fun stageAttachment(uri: android.net.Uri?, type: MediaType, fallback: String, forcedMime: String? = null) {
         if (uri != null) {
-            attachmentError = null
-            discardCapture(pendingAttachment)
-            pendingAttachment = PendingAttachment(resolveMediaFileName(context, uri, fallback),
-                forcedMime ?: context.contentResolver.getType(uri) ?: "application/octet-stream", type, uri = uri)
+            coroutineScope.launch {
+                val attachment = kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
+                    PendingAttachment(resolveMediaFileName(context, uri, fallback),
+                        forcedMime ?: runCatching { context.contentResolver.getType(uri) }.getOrNull()
+                        ?: "application/octet-stream", type, uri = uri)
+                }
+                attachmentError = null
+                discardCapture(pendingAttachment)
+                pendingAttachment?.let { onDiscardAttachment(it.messageId) }
+                pendingAttachment = attachment
+            }
         }
     }
     val photoPickerLauncher = rememberLauncherForActivityResult(ActivityResultContracts.GetContent()) {
@@ -546,22 +557,19 @@ fun ChatScreen(
     }
     pendingAttachment?.let { attachment ->
         AttachmentPreview(attachment, preparingAttachment, attachmentError,
-            onCancel = { discardCapture(attachment); pendingAttachment = null; attachmentError = null }, onSend = {
+            onCancel = {
+                discardCapture(attachment)
+                onDiscardAttachment(attachment.messageId)
+                pendingAttachment = null
+                attachmentError = null
+            }, onSend = {
                 if (!preparingAttachment) coroutineScope.launch {
                     preparingAttachment = true
                     attachmentError = null
                     try {
-                        // Send the original file bytes. Preview/thumbnail decoding never rewrites this image.
-                        val bytes = attachment.uri?.let { readUriWithLimit(context, it) { error -> attachmentError = error } }
-                        if (bytes != null && bytes.isNotEmpty()) {
-                            when (attachment.type) {
-                                MediaType.IMAGE -> onSendImage(attachment.name, bytes, attachment.mimeType)
-                                MediaType.VIDEO -> onSendVideo(attachment.name, bytes, attachment.mimeType)
-                                else -> onSendDocument(attachment.name, bytes, attachment.mimeType)
-                            }
-                            discardCapture(attachment)
-                            pendingAttachment = null
-                        }
+                        onSendAttachment(attachment)
+                        discardCapture(attachment)
+                        pendingAttachment = null
                     } catch (cancelled: kotlinx.coroutines.CancellationException) { throw cancelled }
                     catch (failure: Exception) { attachmentError = failure.message ?: "Unable to prepare attachment" }
                     finally { preparingAttachment = false }
@@ -594,22 +602,67 @@ fun ChatScreen(
     }
     val messageIndices = remember(messages) { messages.mapIndexed { index, message -> message.logicalMessageId to index }.toMap() }
     LaunchedEffect(listState, isLatestWindow, messages.size) {
-        snapshotFlow { Triple(listState.isScrollInProgress, draggingTimeline, listState.layoutInfo) }
-            .collect { (scrolling, dragging, layout) ->
-                // A decoded photo changes layout without a user scroll. Do not interpret that
-                // resize as an instruction to stop following the newest message.
-                if (dragging) { userScrollPending = true; followLatest = false }
-                if (initialPositionApplied && !scrolling && layout.totalItemsCount > 0) {
-                    if (userScrollPending) {
-                        followLatest = isLatestWindow && !listState.canScrollForward
-                        userScrollPending = false
-                        if (followLatest) unreadSinceScroll = 0
-                    } else if (followLatest && isLatestWindow && layout.totalItemsCount == messages.size &&
-                        listState.canScrollForward && (initialMessageId == null || jumpApplied)) {
-                        listState.scrollToItem(messages.lastIndex)
+        var stalledSignature: ChatBottomPinLayout? = null
+        var prevViewportHeight = -1
+        var prevLastVisibleIndex: Int? = null
+        var prevLastVisibleSize: Int? = null
+        var consecutivePins = 0
+        snapshotFlow {
+            val layout = listState.layoutInfo
+            val lastVisible = layout.visibleItemsInfo.lastOrNull()
+            ChatBottomPinLayout(
+                scrolling = listState.isScrollInProgress,
+                dragging = draggingTimeline,
+                totalItemsCount = layout.totalItemsCount,
+                viewportHeight = (layout.viewportEndOffset - layout.viewportStartOffset).coerceAtLeast(0),
+                afterContentPadding = layout.afterContentPadding,
+                firstIndex = listState.firstVisibleItemIndex,
+                firstOffset = listState.firstVisibleItemScrollOffset,
+                lastVisibleIndex = lastVisible?.index,
+                lastVisibleOffset = lastVisible?.offset,
+                lastVisibleSize = lastVisible?.size,
+                canScrollForward = listState.canScrollForward
+            )
+        }.collect { snap ->
+            // A decoded photo or IME resize changes layout without a user scroll. Do not
+            // interpret that resize as an instruction to stop following the newest message.
+            if (snap.dragging) { userScrollPending = true; followLatest = false }
+            if (snap.viewportHeight != prevViewportHeight ||
+                snap.lastVisibleIndex != prevLastVisibleIndex ||
+                snap.lastVisibleSize != prevLastVisibleSize) {
+                stalledSignature = null
+                consecutivePins = 0
+                prevViewportHeight = snap.viewportHeight
+                prevLastVisibleIndex = snap.lastVisibleIndex
+                prevLastVisibleSize = snap.lastVisibleSize
+            }
+            if (initialPositionApplied && !snap.scrolling && snap.totalItemsCount > 0) {
+                if (userScrollPending) {
+                    followLatest = isLatestWindow && !snap.canScrollForward
+                    userScrollPending = false
+                    stalledSignature = null
+                    consecutivePins = 0
+                    if (followLatest) unreadSinceScroll = 0
+                } else if (!snap.canScrollForward) {
+                    stalledSignature = null
+                    consecutivePins = 0
+                } else if (followLatest && isLatestWindow && snap.totalItemsCount == messages.size &&
+                    (initialMessageId == null || jumpApplied) &&
+                    snap != stalledSignature && consecutivePins < 4) {
+                    val beforePos = listState.firstVisibleItemIndex to listState.firstVisibleItemScrollOffset
+                    scrollToLatestBottom(listState, messages.lastIndex)
+                    val afterPos = listState.firstVisibleItemIndex to listState.firstVisibleItemScrollOffset
+                    if (listState.canScrollForward && afterPos == beforePos) {
+                        stalledSignature = snap
+                    } else if (listState.canScrollForward) {
+                        consecutivePins++
+                    } else {
+                        stalledSignature = null
+                        consecutivePins = 0
                     }
                 }
             }
+        }
     }
     LaunchedEffect(messages.lastOrNull()?.logicalMessageId, messages.size, isLatestWindow) {
         if (messages.isNotEmpty()) {
@@ -622,12 +675,12 @@ fun ChatScreen(
             // to the previous empty/short layout and no subsequent model change retries it.
             if (latestRequested && isLatestWindow) {
                 snapshotFlow { listState.layoutInfo.totalItemsCount }.first { it == messages.size }
-                listState.scrollToItem(messages.lastIndex)
+                scrollToLatestBottom(listState, messages.lastIndex)
                 initialPositionApplied = true
                 followLatest = true; unreadSinceScroll = 0; latestRequested = false
             } else if ((initialMessageId == null || jumpApplied) && isLatestWindow && (firstOpen || followLatest || outgoing)) {
                 snapshotFlow { listState.layoutInfo.totalItemsCount }.first { it == messages.size }
-                listState.scrollToItem(messages.lastIndex)
+                scrollToLatestBottom(listState, messages.lastIndex)
                 initialPositionApplied = true
                 followLatest = true
                 unreadSinceScroll = 0
@@ -668,52 +721,40 @@ fun ChatScreen(
         com.torxone.app.ui.components.ConversationAppearanceDialog(appearance, onSaveAppearance) { showAppearance = false }
     }
 
+    val visualAppearance = chatAppearance ?: ChatAppearance.fromLegacy(appearance)
+    val chatPalette = rememberChatPalette(visualAppearance)
+    val framed = visualAppearance.isDepth
     Scaffold(
         topBar = {
+            com.torxone.app.ui.components.ChatHeaderSurface(
+                palette = chatPalette,
+                surfaceStyle = visualAppearance.surfaceStyle,
+                framed = framed
+            ) {
             TopAppBar(
                 title = {
-                    Row(
-                        verticalAlignment = Alignment.CenterVertically,
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .clip(RoundedCornerShape(8.dp))
-                            .clickable { onHeaderClick() }
-                            .padding(vertical = 4.dp)
-                    ) {
-                        com.torxone.app.ui.components.ProfileAvatar(contactName, contactAvatar, Modifier.size(48.dp), previewOnClick = true)
-
-                        Spacer(modifier = Modifier.width(12.dp))
-
-                        Column {
-                            Text(
-                                text = contactName,
-                                style = MaterialTheme.typography.titleMedium,
-                                fontWeight = FontWeight.SemiBold,
-                                maxLines = 1,
-                                overflow = TextOverflow.Ellipsis
-                            )
-
-                            val subtitleText = subtitleOverride ?: when {
-                                isTyping -> "typing…"
-                                presence == PresenceStatus.ONLINE -> "online"
-                                presence == PresenceStatus.OFFLINE && lastSeenAt != null -> formatLastSeen(lastSeenAt)
-                                presence == PresenceStatus.UNKNOWN -> "last seen unavailable"
-                                else -> "offline"
-                            }
-                            val subtitleColor = when {
-                                isTyping -> MaterialTheme.colorScheme.primary
-                                presence == PresenceStatus.ONLINE -> MaterialTheme.colorScheme.onlineStatus
-                                else -> MaterialTheme.colorScheme.onSurfaceVariant
-                            }
-
-                            Text(
-                                text = subtitleText,
-                                style = MaterialTheme.typography.bodySmall,
-                                color = subtitleColor,
-                                fontWeight = if (isTyping || presence == PresenceStatus.ONLINE) FontWeight.Medium else FontWeight.Normal
-                            )
-                        }
+                    val subtitleText = subtitleOverride ?: when {
+                        isTyping -> "typing…"
+                        presence == PresenceStatus.ONLINE -> "online"
+                        presence == PresenceStatus.OFFLINE && lastSeenAt != null -> formatLastSeen(lastSeenAt)
+                        presence == PresenceStatus.UNKNOWN -> "last seen unavailable"
+                        else -> "offline"
                     }
+                    val subtitleColor = when {
+                        isTyping -> MaterialTheme.colorScheme.primary
+                        presence == PresenceStatus.ONLINE -> readableOn(MaterialTheme.colorScheme.onlineStatus, chatPalette.header, 4.5f)
+                        else -> MaterialTheme.colorScheme.onSurfaceVariant
+                    }
+                    com.torxone.app.ui.components.ChatHeaderIdentityContent(
+                        name = contactName,
+                        subtitle = subtitleText,
+                        subtitleColor = subtitleColor,
+                        avatarName = contactName,
+                        avatarHash = contactAvatar,
+                        avatarSize = 48.dp,
+                        previewAvatarOnClick = true,
+                        onClick = onHeaderClick
+                    )
                 },
                 navigationIcon = {
                     IconButton(onClick = { if (selectedIds.isNotEmpty()) selectedIds = emptySet() else onBackClick() }) {
@@ -781,14 +822,16 @@ fun ChatScreen(
                     }
                 },
                 colors = TopAppBarDefaults.topAppBarColors(
-                    containerColor = MaterialTheme.colorScheme.surface
+                    containerColor = Color.Transparent
                 )
             )
+            }
         },
         bottomBar = {
             Box(
                 modifier = Modifier
                     .fillMaxWidth()
+                    .background(chatPalette.composer)
                     .navigationBarsPadding()
                     .imePadding()
             ) {
@@ -825,7 +868,11 @@ fun ChatScreen(
                     onSendRecording = onFinishVoiceRecording,
                     showVoiceNote = true,
                     isSending = isSending,
-                    onCameraClick = ::takePhoto
+                    onCameraClick = ::takePhoto,
+                    chatPalette = chatPalette,
+                    framed = framed,
+                    surfaceStyle = visualAppearance.surfaceStyle,
+                    containerColor = Color.Transparent
                 )
             }
             }
@@ -849,19 +896,7 @@ fun ChatScreen(
         }
         BoxWithConstraints(Modifier.weight(1f).fillMaxWidth()) {
         val maximumBubbleWidth = minOf(maxWidth * 0.80f, 560.dp)
-        val effectiveAppearance = chatAppearance?.let { config ->
-            (appearance ?: ConversationAppearanceEntity("preview")).copy(
-                bubbleStyle = if (config.bubbleStyle == "COMPACT") "SQUARE" else "ROUNDED")
-        } ?: appearance
-        val outgoingColor = chatAppearance?.effectiveAccentId?.let { id ->
-            torXBrandColorScheme(MaterialTheme.colorScheme.surface.luminance() < 0.5f, TorXAccent.resolve(id)).primaryContainer
-        }
-        if (chatAppearance != null) ChatBackground(chatAppearance, Modifier.matchParentSize())
-        else Box(Modifier.matchParentSize().background(when (appearance?.wallpaper) {
-            "WARM" -> lerp(MaterialTheme.colorScheme.background, Color(0xFFC88845), 0.16f)
-            "COOL" -> lerp(MaterialTheme.colorScheme.background, Color(0xFF397A9C), 0.16f)
-            else -> MaterialTheme.colorScheme.background
-        }))
+        ChatBackground(visualAppearance, chatPalette, Modifier.matchParentSize())
         LazyColumn(
             state = listState,
             contentPadding = PaddingValues(
@@ -901,30 +936,25 @@ fun ChatScreen(
                 key = { _, item -> item.message.logicalMessageId }
             ) { _, item ->
                 val message = item.message
-                if (item.dateLabel != null) Box(Modifier.fillMaxWidth().padding(vertical = 10.dp), contentAlignment = Alignment.Center) {
-                    Surface(shape = RoundedCornerShape(16.dp), color = MaterialTheme.colorScheme.surfaceContainer) {
-                        Text(item.dateLabel, Modifier.padding(horizontal = 12.dp, vertical = 5.dp), style = MaterialTheme.typography.labelMedium)
-                    }
-                }
-                if (item.unreadCount > 0) Row(Modifier.fillMaxWidth().padding(vertical = 10.dp), verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                    HorizontalDivider(Modifier.weight(1f))
-                    Text("${item.unreadCount} unread messages", style = MaterialTheme.typography.labelMedium)
-                    HorizontalDivider(Modifier.weight(1f))
-                }
+                if (item.dateLabel != null) com.torxone.app.ui.components.ChatDateSeparator(item.dateLabel, chatPalette)
+                if (item.unreadCount > 0) com.torxone.app.ui.components.ChatUnreadSeparator(item.unreadCount, chatPalette)
                 if (item.startsGroup) Spacer(Modifier.height(5.dp))
-                if (message.isThemeChange) Text(
+                if (message.isThemeChange) com.torxone.app.ui.components.ChatThemeChangeNotice(
                     if (message.direction == MessageDirection.OUTGOING) "You changed the chat theme" else "$contactName changed the chat theme",
-                    modifier = Modifier.fillMaxWidth().padding(vertical = 12.dp),
-                    style = MaterialTheme.typography.labelMedium,
-                    textAlign = androidx.compose.ui.text.style.TextAlign.Center)
+                    chatPalette
+                )
                 else MessageBubble(
                     startsGroup = item.startsGroup,
                     endsGroup = item.endsGroup,
                     maximumWidth = maximumBubbleWidth,
                     message = message,
-                    appearance = effectiveAppearance,
-                    outgoingColor = outgoingColor,
+                    bubbleStyle = visualAppearance.bubbleStyle,
+                    bubbleCornerRadiusDp = visualAppearance.bubbleCornerRadiusDp,
+                    bubbleGradient = visualAppearance.bubbleGradient,
+                    fontScaleOverride = visualAppearance.fontScaleOverride,
+                    depth = framed,
+                    palette = chatPalette,
+                    appearanceColors = chatPalette.bubble(message.direction == MessageDirection.OUTGOING),
                     contactName = contactName,
                     isHighlighted = message.logicalMessageId == highlightedMessageId || message.logicalMessageId in selectedIds,
                     onReply = { onReply(message) },
@@ -975,7 +1005,9 @@ fun ChatScreen(
             latestRequested = !isLatestWindow
             onJumpToLatest?.invoke()
             if (isLatestWindow && messages.isNotEmpty()) coroutineScope.launch {
-                listState.animateScrollToItem(messages.lastIndex); followLatest = true; unreadSinceScroll = 0
+                listState.animateScrollToItem(messages.lastIndex)
+                if (listState.canScrollForward) scrollToLatestBottom(listState, messages.lastIndex)
+                followLatest = true; unreadSinceScroll = 0
             }
         }, modifier = Modifier.align(Alignment.BottomEnd).padding(
             end = 12.dp, bottom = innerPadding.calculateBottomPadding() + 12.dp)) {
@@ -1251,8 +1283,13 @@ private fun MessageBubble(
     startsGroup: Boolean = true,
     endsGroup: Boolean = true,
     maximumWidth: androidx.compose.ui.unit.Dp = 310.dp,
-    outgoingColor: Color? = null,
-    appearance: ConversationAppearanceEntity?,
+    bubbleStyle: String,
+    bubbleCornerRadiusDp: Int?,
+    bubbleGradient: Boolean,
+    fontScaleOverride: String?,
+    depth: Boolean,
+    palette: ChatPalette,
+    appearanceColors: ChatBubblePalette,
     contactName: String,
     isHighlighted: Boolean,
     onReply: () -> Unit,
@@ -1279,17 +1316,10 @@ private fun MessageBubble(
     val maximumDrag = with(LocalDensity.current) { 104.dp.toPx() }
     val returnedOffset by animateFloatAsState(dragOffsetX, spring(), label = "replyReturn")
 
-    val baseBubbleColor = if (isOutgoing)
-        outgoingColor ?: when (appearance?.theme) {
-            "OCEAN" -> lerp(MaterialTheme.colorScheme.surface, Color(0xFF397A9C), 0.22f)
-            "FOREST" -> lerp(MaterialTheme.colorScheme.surface, Color(0xFF43835A), 0.22f)
-            else -> MaterialTheme.colorScheme.primaryContainer
-        }
-    else
-        MaterialTheme.colorScheme.surfaceVariant
+    val baseBubbleColor = appearanceColors.surface
 
     val targetColor = if (isHighlighted)
-        MaterialTheme.colorScheme.tertiaryContainer
+        palette.highlightContainer
     else
         baseBubbleColor
 
@@ -1298,6 +1328,10 @@ private fun MessageBubble(
         animationSpec = tween(durationMillis = 300),
         label = "highlightAnimation"
     )
+
+    val themeColors = MaterialTheme.colorScheme
+    val bubbleColors = if (animatedColor == baseBubbleColor) appearanceColors else
+        ChatPalette.bubbleColors(animatedColor, appearanceColors.accent, themeColors, bubbleGradient)
 
     val draggableState = rememberDraggableState { delta ->
         dragging = true
@@ -1333,7 +1367,15 @@ private fun MessageBubble(
             horizontalAlignment = if (isOutgoing) Alignment.End else Alignment.Start
         ) {
             Box {
-            Surface(
+            com.torxone.app.ui.components.ChatBubbleSurface(
+                shape = chatBubbleShape(bubbleStyle, bubbleCornerRadiusDp, isOutgoing, startsGroup, endsGroup),
+                backgroundColor = animatedColor,
+                secondaryColor = bubbleColors.surfaceSecondary,
+                useGradient = bubbleGradient,
+                contentColor = bubbleColors.text,
+                highlighted = isHighlighted,
+                depth = depth,
+                dividerColor = palette.divider,
                 modifier = Modifier
                     .widthIn(max = maximumWidth)
                     .combinedClickable(
@@ -1345,15 +1387,7 @@ private fun MessageBubble(
                             if (message.isDeleted) onLongClick() else showReactions = true
                         },
                         onLongClickLabel = "React or open message actions"
-                    ),
-                shape = RoundedCornerShape(
-                    topStart = if (appearance?.bubbleStyle == "SQUARE" || (!isOutgoing && !startsGroup)) 4.dp else 16.dp,
-                    topEnd = if (appearance?.bubbleStyle == "SQUARE" || (isOutgoing && !startsGroup)) 4.dp else 16.dp,
-                    bottomStart = if (appearance?.bubbleStyle == "SQUARE" || (!isOutgoing && !endsGroup)) 4.dp else 16.dp,
-                    bottomEnd = if (appearance?.bubbleStyle == "SQUARE" || (isOutgoing && !endsGroup)) 4.dp else 16.dp
-                ),
-                color = animatedColor,
-                tonalElevation = 2.dp
+                    )
             ) {
                 Column(modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp)) {
                     // Sender display name (for group chats)
@@ -1362,16 +1396,16 @@ private fun MessageBubble(
                             text = message.senderDisplayName,
                             style = MaterialTheme.typography.labelMedium,
                             fontWeight = FontWeight.Bold,
-                            color = MaterialTheme.colorScheme.primary,
+                            color = readableOn(bubbleColors.accent, animatedColor),
                             modifier = Modifier.padding(bottom = 2.dp)
                         )
                     }
 
                     // Quoted snippet
                     if (message.quotedMessage != null && !message.isDeleted) {
-                        QuotedBubbleView(
+                        com.torxone.app.ui.components.ChatQuotedBubble(
                             quoted = message.quotedMessage,
-                            isOutgoingBubble = isOutgoing,
+                            colors = bubbleColors,
                             onClick = { onQuoteClick(message.quotedMessage.messageId) }
                         )
                         Spacer(modifier = Modifier.height(4.dp))
@@ -1388,19 +1422,19 @@ private fun MessageBubble(
                                 Icons.Default.Block,
                                 contentDescription = null,
                                 modifier = Modifier.size(16.dp),
-                                tint = if (isOutgoing) MaterialTheme.colorScheme.onPrimaryContainer.copy(alpha = 0.7f) else MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.7f)
+                                tint = bubbleColors.metadata
                             )
                             Text(
                                 text = if (message.expiresAt != null) "This message expired or was deleted" else "This message was deleted",
                                 style = MaterialTheme.typography.bodyMedium.copy(fontStyle = FontStyle.Italic),
-                                color = if (isOutgoing) MaterialTheme.colorScheme.onPrimaryContainer.copy(alpha = 0.7f) else MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.7f)
+                                color = bubbleColors.metadata
                             )
                         }
                     } else {
                         // Media Attachment View (if present)
                         message.media?.let { media ->
                             when (media.type) {
-                                MediaType.IMAGE -> ImageBubbleView(media, isOutgoing)
+                                MediaType.IMAGE -> ImageBubbleView(media, isOutgoing, bubbleColors)
                                 MediaType.VOICE_NOTE -> VoiceNoteBubbleView(media, isOutgoing, onDownload)
                                 MediaType.VIDEO -> VideoBubbleView(media, isOutgoing, onDownload)
                                 MediaType.DOCUMENT -> DocumentBubbleView(media, isOutgoing, onDownload)
@@ -1415,8 +1449,8 @@ private fun MessageBubble(
                         if (message.media == null || (message.body != null && message.body != message.media.fileName)) {
                             Text(
                                 text = remember(message.body) { com.torxone.app.ui.components.SafeRichText.render(message.body.orEmpty()) },
-                                style = MaterialTheme.typography.bodyLarge,
-                                color = if (isOutgoing) MaterialTheme.colorScheme.onPrimaryContainer else MaterialTheme.colorScheme.onSurfaceVariant
+                                style = com.torxone.app.ui.components.scaledChatBodyStyle(MaterialTheme.typography.bodyLarge, fontScaleOverride),
+                                color = bubbleColors.text
                             )
                         }
                     }
@@ -1431,26 +1465,24 @@ private fun MessageBubble(
                             Text(
                                 text = "(edited)",
                                 style = MaterialTheme.typography.labelSmall.copy(fontStyle = FontStyle.Italic),
-                                color = if (isOutgoing) MaterialTheme.colorScheme.onPrimaryContainer.copy(alpha = 0.7f) else MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.7f)
+                                color = bubbleColors.metadata
                             )
                         }
 
                         if (message.expiresAt != null && !message.isDeleted) {
                             Icon(Icons.Default.Timer, contentDescription = "Disappears at ${SimpleDateFormat("MMM d, HH:mm", Locale.getDefault()).format(Date(message.expiresAt))}",
-                                modifier = Modifier.size(12.dp), tint = MaterialTheme.colorScheme.onSurfaceVariant)
+                                modifier = Modifier.size(12.dp), tint = bubbleColors.metadata)
                         }
 
                         if (endsGroup) Text(
                             text = formatMessageTime(message.createdAt),
                             style = MaterialTheme.typography.labelSmall,
-                            color = if (isOutgoing) MaterialTheme.colorScheme.onPrimaryContainer.copy(alpha = 0.7f) else MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.7f)
+                            color = bubbleColors.metadata
                         )
 
                         if (isOutgoing && !message.isDeleted) {
-                            DeliveryStatusIcon(
-                                status = message.status,
-                                tint = MaterialTheme.colorScheme.onPrimaryContainer.copy(alpha = 0.7f)
-                            )
+                            ChatDeliveryStatusIcon(message.status, bubbleColors.metadata, bubbleColors.accent,
+                                readableOn(themeColors.error, animatedColor, 3f))
                         }
                     }
                 }
@@ -1492,8 +1524,9 @@ private fun MessageBubble(
                     horizontalArrangement = Arrangement.spacedBy(4.dp)
                 ) {
                     for (reaction in message.reactions) {
-                        ReactionPill(
+                        com.torxone.app.ui.components.ChatReactionPill(
                             reaction = reaction,
+                            palette = palette,
                             onClick = { onToggleReaction(reaction.emoji) }
                         )
                     }
@@ -1508,7 +1541,7 @@ private fun MessageBubble(
 // ═══════════════════════════════════════════════════════════════
 
 @Composable
-private fun ImageBubbleView(media: MediaUiModel, isOutgoing: Boolean) {
+private fun ImageBubbleView(media: MediaUiModel, isOutgoing: Boolean, bubbleColors: ChatBubblePalette) {
     val animatedDrawable by produceState<AnimatedImageDrawable?>(null, media.localPath, media.mimeType) {
         value = withContext(kotlinx.coroutines.Dispatchers.IO) { if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P &&
             media.mimeType.equals("image/gif", ignoreCase = true) &&
@@ -1565,12 +1598,12 @@ private fun ImageBubbleView(media: MediaUiModel, isOutgoing: Boolean) {
                         Icons.Default.Image,
                         contentDescription = null,
                         modifier = Modifier.size(48.dp),
-                        tint = if (isOutgoing) MaterialTheme.colorScheme.onPrimaryContainer else MaterialTheme.colorScheme.primary
+                        tint = bubbleColors.accent
                     )
                     Text(
                         text = "${media.fileSize / 1024} KB",
                         style = MaterialTheme.typography.labelSmall,
-                        color = if (isOutgoing) MaterialTheme.colorScheme.onPrimaryContainer.copy(alpha = 0.8f) else MaterialTheme.colorScheme.onSurfaceVariant
+                        color = bubbleColors.metadata
                     )
                 }
             }
@@ -1731,116 +1764,6 @@ private fun DocumentBubbleView(media: MediaUiModel, isOutgoing: Boolean, onDownl
     }
 }
 
-@Composable
-private fun ReactionPill(
-    reaction: ReactionSummaryUiModel,
-    onClick: () -> Unit
-) {
-    Surface(
-        shape = RoundedCornerShape(12.dp),
-        color = if (reaction.userReacted) MaterialTheme.colorScheme.primaryContainer else MaterialTheme.colorScheme.surfaceVariant,
-        tonalElevation = 2.dp,
-        modifier = Modifier
-            .clip(RoundedCornerShape(12.dp))
-            .sizeIn(minWidth = 48.dp, minHeight = 48.dp)
-            .semantics {
-                contentDescription = "${reaction.emoji}, ${reaction.count} reactions"
-                stateDescription = if (reaction.userReacted) "Your reaction; tap to remove" else "Tap to react"
-            }
-            .clickable(onClick = onClick)
-    ) {
-        Row(
-            modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp),
-            verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(2.dp)
-        ) {
-            Text(text = reaction.emoji, fontSize = 12.sp)
-            if (reaction.count > 1) {
-                Text(
-                    text = reaction.count.toString(),
-                    style = MaterialTheme.typography.labelSmall,
-                    fontWeight = FontWeight.Bold,
-                    color = if (reaction.userReacted) MaterialTheme.colorScheme.onPrimaryContainer else MaterialTheme.colorScheme.onSurfaceVariant
-                )
-            }
-        }
-    }
-}
-
-@Composable
-private fun QuotedBubbleView(
-    quoted: QuotedMessageUiModel,
-    isOutgoingBubble: Boolean,
-    onClick: () -> Unit
-) {
-    Surface(
-        modifier = Modifier
-            .fillMaxWidth()
-            .clip(RoundedCornerShape(8.dp))
-            .clickable(onClick = onClick),
-        color = if (isOutgoingBubble)
-            MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.35f)
-        else
-            MaterialTheme.colorScheme.surface.copy(alpha = 0.6f)
-    ) {
-        Row(modifier = Modifier.padding(6.dp)) {
-            Box(
-                modifier = Modifier
-                    .width(3.dp)
-                    .height(34.dp)
-                    .background(
-                        if (isOutgoingBubble) MaterialTheme.colorScheme.onPrimaryContainer else MaterialTheme.colorScheme.primary,
-                        RoundedCornerShape(2.dp)
-                    )
-            )
-            Spacer(modifier = Modifier.width(8.dp))
-            Column {
-                Text(
-                    text = quoted.senderName,
-                    style = MaterialTheme.typography.labelSmall,
-                    fontWeight = FontWeight.Bold,
-                    color = if (isOutgoingBubble) MaterialTheme.colorScheme.onPrimaryContainer else MaterialTheme.colorScheme.primary
-                )
-                Text(
-                    text = quoted.previewText,
-                    style = MaterialTheme.typography.bodySmall,
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis,
-                    color = if (isOutgoingBubble) MaterialTheme.colorScheme.onPrimaryContainer.copy(alpha = 0.85f) else MaterialTheme.colorScheme.onSurfaceVariant
-                )
-            }
-        }
-    }
-}
-
-@Composable
-private fun DeliveryStatusIcon(
-    status: DeliveryStatus,
-    tint: Color
-) {
-    val presentation = DeliveryPresentation.from(status)
-    val isRead = presentation.read
-    val icon = when (presentation.glyph) {
-        DeliveryGlyph.WAITING -> Icons.Default.Schedule
-        DeliveryGlyph.SENT -> Icons.Default.Done
-        DeliveryGlyph.RECEIVED -> Icons.Default.DoneAll
-        DeliveryGlyph.ERROR -> Icons.Default.ErrorOutline
-        DeliveryGlyph.EXPIRED -> Icons.Default.TimerOff
-    }
-
-
-    Icon(
-        imageVector = icon,
-        contentDescription = presentation.label,
-        modifier = Modifier.size(14.dp),
-        tint = if (isRead)
-            MaterialTheme.colorScheme.readReceipt
-        else if (status == DeliveryStatus.FAILED)
-            MaterialTheme.colorScheme.error
-        else
-            tint
-    )
-}
 
 private fun formatMessageTime(timestamp: Long): String {
     return SimpleDateFormat("HH:mm", Locale.getDefault()).format(Date(timestamp))
@@ -1863,38 +1786,43 @@ private fun resolveMediaFileName(context: android.content.Context, uri: android.
     }
 }
 
-private suspend fun readUriWithLimit(
-    context: android.content.Context,
-    uri: android.net.Uri,
-    maxBytes: Int = 32 * 1024 * 1024,
-    onError: (String) -> Unit = {}
-): ByteArray? {
-    return try {
-        val bytes = kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
-            context.contentResolver.openInputStream(uri)?.use { input ->
-                val output = java.io.ByteArrayOutputStream(minOf(maxBytes, 64 * 1024))
-                val buffer = ByteArray(64 * 1024)
-                while (true) {
-                    val count = input.read(buffer)
-                    if (count < 0) break
-                    require(output.size().toLong() + count <= maxBytes) { "Attachment exceeds ${maxBytes / (1024 * 1024)} MB" }
-                    output.write(buffer, 0, count)
-                }
-                output.toByteArray().also { require(it.isNotEmpty()) { "Selected attachment is empty" } }
-            } ?: error("Cannot read selected attachment")
-        }
-        bytes
-    } catch (error: Exception) {
-        if (error is kotlinx.coroutines.CancellationException) throw error
-        kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.Main) {
-            onError(error.message ?: "Cannot read attachment")
-        }
-        null
-    }
-}
-
 private fun reactionName(emoji: String): String = when (emoji) {
     "👍" -> "thumbs up"; "❤️" -> "heart"; "😂" -> "laughing"; "😮" -> "surprised"
     "😢" -> "sad"; "🙏" -> "thanks"; "🎉" -> "celebration"; "🔥" -> "fire"; "👏" -> "applause"
     "✅" -> "check mark"; "💯" -> "hundred points"; "🤔" -> "thinking"; else -> emoji
+}
+
+private data class ChatBottomPinLayout(
+    val scrolling: Boolean,
+    val dragging: Boolean,
+    val totalItemsCount: Int,
+    val viewportHeight: Int,
+    val afterContentPadding: Int,
+    val firstIndex: Int,
+    val firstOffset: Int,
+    val lastVisibleIndex: Int?,
+    val lastVisibleOffset: Int?,
+    val lastVisibleSize: Int?,
+    val canScrollForward: Boolean
+)
+
+/** Scrolls to align the bottom of [lastIndex] + bottom padding cleanly inside the viewport. */
+internal suspend fun scrollToLatestBottom(listState: LazyListState, lastIndex: Int) {
+    if (lastIndex < 0) return
+    val layout = listState.layoutInfo
+    val viewportHeight = (layout.viewportEndOffset - layout.viewportStartOffset).coerceAtLeast(0)
+    val lastItem = layout.visibleItemsInfo.lastOrNull { it.index == lastIndex }
+    val initialOffset = if (lastItem != null) {
+        (lastItem.size + layout.afterContentPadding - viewportHeight).coerceAtLeast(0)
+    } else 0
+    listState.scrollToItem(lastIndex, initialOffset)
+    if (listState.canScrollForward) {
+        val updated = listState.layoutInfo
+        val measured = updated.visibleItemsInfo.lastOrNull { it.index == lastIndex } ?: return
+        val updatedViewportHeight = (updated.viewportEndOffset - updated.viewportStartOffset).coerceAtLeast(0)
+        val bottomOffset = (measured.size + updated.afterContentPadding - updatedViewportHeight).coerceAtLeast(0)
+        if (bottomOffset > 0 && (listState.firstVisibleItemIndex != lastIndex || listState.firstVisibleItemScrollOffset != bottomOffset)) {
+            listState.scrollToItem(lastIndex, bottomOffset)
+        }
+    }
 }

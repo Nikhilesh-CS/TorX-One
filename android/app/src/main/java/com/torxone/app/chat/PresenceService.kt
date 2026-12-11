@@ -289,13 +289,14 @@ class PresenceService(
         payload: ByteArray,
         ttlMs: Long
     ) {
-        try {
-            val connection = connectionManager.getConnectionByRelationship(relationshipId) ?: return
-            val localId = localIdentityIdProvider() ?: return
-            val recipient = contactDao?.getByRelationshipId(relationshipId)?.remoteIdentityId
-                ?: remoteIdentityProvider(relationshipId)
-                ?: return
-            if (recipient.isBlank() || recipient == com.torxone.app.data.entity.ContactEntity.REMOTE_IDENTITY_UNKNOWN) return
+        withContext(Dispatchers.IO) {
+            try {
+                val connection = connectionManager.getConnectionByRelationship(relationshipId) ?: return@withContext
+                val localId = localIdentityIdProvider() ?: return@withContext
+                val recipient = contactDao?.getByRelationshipId(relationshipId)?.remoteIdentityId
+                    ?: remoteIdentityProvider(relationshipId)
+                    ?: return@withContext
+                if (recipient.isBlank() || recipient == com.torxone.app.data.entity.ContactEntity.REMOTE_IDENTITY_UNKNOWN) return@withContext
 
             val envelope = SecureEnvelope(
                 protocolVersion = 1,
@@ -326,8 +327,9 @@ class PresenceService(
             agent.sendEphemeral(deliveryItem, ttlMs)
         } catch (e: CancellationException) {
             throw e
-        } catch (e: Exception) {
-            Log.w(TAG, "Failed to send ephemeral")
+            } catch (e: Exception) {
+                Log.w(TAG, "Failed to send ephemeral")
+            }
         }
     }
 }

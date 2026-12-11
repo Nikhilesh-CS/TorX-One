@@ -34,6 +34,9 @@ jobs:
           TORX_TURN_USERNAME: ${{ secrets.TORX_TURN_USERNAME }}
           TORX_TURN_CREDENTIAL: ${{ secrets.TORX_TURN_CREDENTIAL }}
         run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "$(git rev-parse "$GITHUB_SHA^{commit}")"
+          test "$(git rev-parse HEAD)" = "$(git rev-parse "$GITHUB_REF^{commit}")"
           # The official 1.0 gate requires independent review and real beta evidence.
           # Pre-1.0 candidates can be built for assessment without fabricating results.
           if [[ "$GITHUB_REF_NAME" =~ ^v[1-9][0-9]*\. ]]; then
@@ -76,7 +79,7 @@ jobs:
           python3 android/tools/inventory_apk_native.py --apk release-artifacts/torx-one.apk --output release-artifacts/native-libraries.json
           cp android/app/build/reports/security/{sbom.cdx.json,dependencies.txt} release-artifacts/
           cp android/app/build/outputs/mapping/release/mapping.txt release-artifacts/
-          printf '%s\n' "$GITHUB_SHA" > release-artifacts/source-commit.txt
+          git rev-parse HEAD > release-artifacts/source-commit.txt
           python3 android/tools/generate_update_metadata.py \
             --apk release-artifacts/torx-one.apk --output release-artifacts \
             --tag "$GITHUB_REF_NAME" --aapt "$tools/aapt" --apksigner "$tools/apksigner" \
@@ -84,6 +87,7 @@ jobs:
             --notes docs/GITHUB_RELEASE_NOTES.md
           rm release-artifacts/torx-one.apk
           (cd release-artifacts && sha256sum torxone-*.apk update.json sbom.cdx.json dependencies.txt native-libraries.json mapping.txt signing-certificate.txt candidate-verification.json source-commit.txt > SHA256SUMS)
+          (cd release-artifacts && sha256sum --check SHA256SUMS)
       - uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4
         with:
           subject-path: release-artifacts/torxone-*.apk

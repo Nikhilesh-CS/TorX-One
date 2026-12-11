@@ -46,11 +46,12 @@ class RoutedDedicatedMediaTransport(
 class HybridDedicatedMediaTransport(
     private val rtcSend: suspend (TransportDestination, ByteArray) -> Boolean,
     private val fallback: DedicatedMediaTransport,
-    private val rtcAttemptTimeoutMs: Long = 40_000L
+    private val rtcAttemptTimeoutMs: Long = 6_000L
 ) : DedicatedMediaTransport {
     init { require(rtcAttemptTimeoutMs > 0) }
 
     override suspend fun send(destination: TransportDestination, frame: DedicatedMediaFrame): TransportResult {
+        val started = System.nanoTime()
         val rtcAccepted = try {
             // Covers lane setup as well as receiver ACK; a stalled optional lane releases Tor.
             kotlinx.coroutines.withTimeoutOrNull(rtcAttemptTimeoutMs) {
@@ -60,10 +61,25 @@ class HybridDedicatedMediaTransport(
             if (error is kotlinx.coroutines.CancellationException) throw error
             false
         }
-        if (rtcAccepted) {
-            return TransportResult.Accepted(com.torxone.app.transport.TransportType.WEBRTC)
+        com.torxone.app.transport.DeliveryDiagnostics.event(
+            "media_route", destination.relationshipId, delivery = frame.mediaId,
+            transport = com.torxone.app.transport.TransportType.WEBRTC,
+            state = if (rtcAccepted) "TRANSPORT_ACCEPTED" else "RECOVERY_RETRY",
+            elapsedMs = (System.nanoTime() - started) / 1_000_000
+        )
+        if (rtcAccepted) return TransportResult.Accepted(com.torxone.app.transport.TransportType.WEBRTC)
+        val fallbackStarted = System.nanoTime()
+        return fallback.send(destination, frame).also { result ->
+            com.torxone.app.transport.DeliveryDiagnostics.event(
+                "media_route", destination.relationshipId, delivery = frame.mediaId,
+                transport = when (result) {
+                    is TransportResult.Accepted -> result.transportType
+                    is TransportResult.Failed -> result.transportType
+                },
+                state = if (result is TransportResult.Accepted) "TRANSPORT_ACCEPTED" else "IO_FAILURE",
+                elapsedMs = (System.nanoTime() - fallbackStarted) / 1_000_000
+            )
         }
-        return fallback.send(destination, frame)
     }
 }
 

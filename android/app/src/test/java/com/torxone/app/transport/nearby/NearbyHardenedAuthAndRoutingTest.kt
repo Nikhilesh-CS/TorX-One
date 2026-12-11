@@ -182,4 +182,78 @@ class NearbyHardenedAuthAndRoutingTest {
         val proof = decoded as NearbyWireFrame.Control.AuthProof
         assertEquals("AuthProof must match requested relationship only", rel1, proof.relationshipId)
     }
+
+    @Test
+    fun testMutualAuthAcceptsAuthOkAfterInboundAuthProof() = runBlocking {
+        val relId = "rel-mutual-1"
+        val sendAuth = ByteArray(32) { 0x11 }
+        val recvAuth = ByteArray(32) { 0x22 }
+        connManager.registerConnection(
+            Connection(
+                relationshipId = relId,
+                generation = 1,
+                sendQueueId = "q-send",
+                recvQueueId = "q-recv",
+                sendAuth = sendAuth,
+                recvAuth = recvAuth
+            )
+        )
+        val epPeer = NearbyTransportTest.SimulatedNearbyAdapter("ep-peer", network)
+        var capturedChallenge: ByteArray? = null
+        epPeer.payloadCallback = object : com.google.android.gms.nearby.connection.PayloadCallback() {
+            override fun onPayloadReceived(endpointId: String, payload: Payload) {
+                val frame = NearbyWireFrame.decode(payload.asBytes() ?: return)
+                if (frame is NearbyWireFrame.Control.Hello) capturedChallenge = frame.challenge
+            }
+            override fun onPayloadTransferUpdate(endpointId: String, update: com.google.android.gms.nearby.connection.PayloadTransferUpdate) {}
+        }
+        adapter.activeConnections.add("ep-peer")
+        epPeer.activeConnections.add("ep-local")
+
+        // 1. Complete connection + receive remote HELLO (sending AuthProof & expecting AuthOk)
+        transport.connectionLifecycleCallback.onConnectionResult(
+            "ep-peer",
+            com.google.android.gms.nearby.connection.ConnectionResolution(com.google.android.gms.common.api.Status.RESULT_SUCCESS)
+        )
+        val localChallenge = requireNotNull(capturedChallenge)
+        val peerChallenge = ByteArray(16) { 0x55 }
+        val localChallengeHint = IdentityCrypto.hmacSha256(
+            recvAuth,
+            "torx-rel-hint-v2:".toByteArray(Charsets.UTF_8) + peerChallenge
+        ).take(16).joinToString("") { "%02x".format(it) }
+        val peerHello = NearbyWireFrame.Control.Hello(
+            protocolVersion = 1,
+            peerTieBreaker = 1L,
+            supportedFeatures = listOf("rel-hint:$localChallengeHint"),
+            maxFrameSize = 65536,
+            challenge = peerChallenge
+        )
+        transport.payloadCallback.onPayloadReceived("ep-peer", Payload.fromBytes(peerHello.encode()))
+
+        // 2. Peer's AuthProof arrives BEFORE peer's AuthOk, setting READY first
+        val peerProof = IdentityCrypto.hmacSha256(
+            recvAuth,
+            localChallenge + "torx-nearby-auth-v1".toByteArray(Charsets.UTF_8)
+        )
+        transport.payloadCallback.onPayloadReceived(
+            "ep-peer",
+            Payload.fromBytes(NearbyWireFrame.Control.AuthProof(relId, peerProof, "q-recv", "q-send").encode())
+        )
+        assertTrue(transport.directRouteTable.isReady(relId))
+
+        // 3. Peer's delayed AuthOk must still be accepted without disconnecting
+        transport.payloadCallback.onPayloadReceived(
+            "ep-peer",
+            Payload.fromBytes(NearbyWireFrame.Control.AuthOk(relId).encode())
+        )
+        assertTrue("Route must remain READY after mutual AuthOk", transport.directRouteTable.isReady(relId))
+        assertTrue("Peer must stay connected after mutual AuthOk", adapter.activeConnections.contains("ep-peer"))
+
+        // 4. Duplicate/replayed AuthOk after consumption must still be rejected
+        transport.payloadCallback.onPayloadReceived(
+            "ep-peer",
+            Payload.fromBytes(NearbyWireFrame.Control.AuthOk(relId).encode())
+        )
+        assertFalse("Duplicate AuthOk must be rejected", adapter.activeConnections.contains("ep-peer"))
+    }
 }

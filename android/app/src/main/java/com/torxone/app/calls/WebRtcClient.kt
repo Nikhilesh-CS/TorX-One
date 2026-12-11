@@ -33,6 +33,7 @@ class WebRtcClient(
         private const val AUDIO_TRACK_ID = "torx-audio-0"
         private const val VIDEO_TRACK_ID = "torx-video-0"
         private const val LOCAL_STREAM_ID = "torx-stream-0"
+        private const val CALL_END_MAGIC = 0x54584345 // TXCE
     }
 
     private var peerConnectionFactory: PeerConnectionFactory? = null
@@ -234,9 +235,30 @@ class WebRtcClient(
                 }
                 val packet = ByteArray(data.remaining())
                 data.get(packet)
+                if (packet.size > 4 && java.nio.ByteBuffer.wrap(packet, 0, 4).int == CALL_END_MAGIC) {
+                    val endedCallId = String(packet, 4, packet.size - 4, Charsets.UTF_8)
+                    scope.launch {
+                        callManager.onRemoteEnd(endedCallId, CallEndReason.REMOTE_HANGUP)
+                    }
+                    return
+                }
                 pipe.receive(packet)
             }
         })
+    }
+
+    fun sendCallEndSignal(callId: String): Boolean {
+        val channel = mediaChannel ?: return false
+        if (channel.state() != DataChannel.State.OPEN) return false
+        val idBytes = callId.toByteArray(Charsets.UTF_8)
+        if (idBytes.size > 256) return false
+        val packet = java.nio.ByteBuffer.allocate(4 + idBytes.size)
+            .putInt(CALL_END_MAGIC)
+            .put(idBytes)
+            .array()
+        return runCatching {
+            channel.send(DataChannel.Buffer(java.nio.ByteBuffer.wrap(packet), true))
+        }.getOrDefault(false)
     }
 
     suspend fun sendDedicatedMedia(relationshipId: String, frame: ByteArray): Boolean {

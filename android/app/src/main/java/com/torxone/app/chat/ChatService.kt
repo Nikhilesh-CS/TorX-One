@@ -419,14 +419,6 @@ class ChatService(
     }
 
     /**
-     * Resets the Double Ratchet session state for a relationship.
-     */
-    suspend fun resetSession(relationshipId: String) {
-        sessionCrypto.resetSession(relationshipId)
-        Log.i(TAG, "[SESSION RESET] Double ratchet session cleared")
-    }
-
-    /**
      * Send or remove an emoji reaction on a target message.
      */
     suspend fun sendReaction(

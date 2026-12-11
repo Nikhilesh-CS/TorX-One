@@ -130,12 +130,13 @@ class ConnectionManager(
 
     /**
      * Phase 1 of atomic receive sequence advancement:
-     * Validates that the incoming sequence is strictly greater than the current receive sequence.
+     * Validates that the incoming sequence is the next one in this relationship.
      * Does NOT mutate in-memory state or database.
      */
     fun validateRecvSequence(relationshipId: String, sequence: Long): Boolean {
         val conn = connectionsByRelationship[relationshipId] ?: return false
-        return sequence > maxOf(conn.recvSequence, recvSequenceReservations[relationshipId] ?: 0L)
+        return conn.recvSequence < Long.MAX_VALUE && sequence == conn.recvSequence + 1 &&
+            !recvSequenceReservations.containsKey(relationshipId)
     }
 
     /** Reserve the lane synchronously before decrypt/dispatch enters the per-session actor. */

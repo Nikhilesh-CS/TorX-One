@@ -38,7 +38,8 @@ class GroupService(
     private val sessionStore: com.torxone.app.crypto.SessionStore? = null,
     private val featureDao: FeatureDao? = null,
     private val securityPolicyService: com.torxone.app.privacy.SecurityPolicyService? = null,
-    private val canSendText: suspend () -> Boolean = { true }
+    private val canSendText: suspend () -> Boolean = { true },
+    private val peerControl: com.torxone.app.connection.PeerControlService? = null
 ) {
     companion object {
         private const val TAG = "GroupService"
@@ -87,6 +88,8 @@ class GroupService(
                 "Cannot create group: no active pairwise relationship for ${contact.contactId}"
             }
         }
+
+        peerControl?.requireMesh(initialMembers.map { it.remoteIdentityId to it.relationshipId })
 
         val groupEntity = GroupEntity(
             groupId = groupId,
@@ -577,7 +580,7 @@ class GroupService(
     // ─── Membership Operations & Epoch Enforcement ────────────────────────────
 
     /**
-     * Adds a new member to the group. Enforces OWNER/ADMIN authorization and advances epoch.
+     * The active creator can invite a new or former member.
      */
     suspend fun addMember(
         groupId: String,
@@ -591,8 +594,10 @@ class GroupService(
         val selfMember = groupMemberDao.getMember(groupId, localIdentityId)
             ?: return false
         val selfRole = GroupMemberRole.fromString(selfMember.role)
-        if (selfRole != GroupMemberRole.OWNER && selfRole != GroupMemberRole.ADMIN) {
-            Log.w(TAG, "Unauthorized member addition rejected")
+        if (selfMember.state != GroupMemberState.ACTIVE.name ||
+            localIdentityId != group.creatorIdentityId || selfRole != GroupMemberRole.OWNER ||
+            role == GroupMemberRole.OWNER) {
+            Log.w(TAG, "Member additions require the active creator; ownership uses role change")
             return false
         }
 
@@ -610,10 +615,23 @@ class GroupService(
             return false
         }
 
+        val savedMembers = groupMemberDao.getMembers(groupId)
+        val former = savedMembers.firstOrNull { it.memberIdentityId == contact.remoteIdentityId }
+        if (former != null && (former.state !in setOf(GroupMemberState.LEFT.name, GroupMemberState.REMOVED.name) ||
+                former.removedEpoch == null || former.relationshipId != contact.relationshipId)) return false
+        val roster = savedMembers.filter { it.state == GroupMemberState.ACTIVE.name && it.memberIdentityId != localIdentityId }
+        val proposed = roster.map { it.memberIdentityId to it.relationshipId } +
+            (contact.remoteIdentityId to contact.relationshipId)
+        if (former != null && peerControl != null && !proposed.all { (_, relationshipId) ->
+                peerControl.supports(relationshipId, PeerFeature.GROUP_REJOIN_V1)
+            }) error("Rejoining requires updated TorX One versions for the invited member and current group members.")
+        peerControl?.requireMesh(proposed)
+        if (groupDao.getById(groupId)?.epoch != group.epoch) error("Group membership changed. Try the invitation again.")
+
         val previousEpoch = group.epoch
         val newEpoch = previousEpoch + 1
         val now = System.currentTimeMillis()
-
+        val rejoin = former?.removedEpoch?.let { GroupRejoinProof(it, previousEpoch) }
         val newMemberEntity = GroupMemberEntity(
             groupId = groupId,
             memberIdentityId = contact.remoteIdentityId,
@@ -626,7 +644,9 @@ class GroupService(
         )
 
         // Build the exact post-transition roster before changing local state.
-        val allMembers = groupMemberDao.getActiveMembers(groupId) + newMemberEntity
+        val allMembers = savedMembers.filter { it.memberIdentityId != contact.remoteIdentityId &&
+            (rejoin != null || it.state == GroupMemberState.ACTIVE.name) } + newMemberEntity
+        require(allMembers.size <= 128) { "The saved group roster exceeds the secure invitation limit." }
         val rosterSnapshot = allMembers.map {
             GroupMemberSnapshot(
                 identityId = it.memberIdentityId,
@@ -642,7 +662,8 @@ class GroupService(
             creatorIdentity = group.creatorIdentityId,
             epoch = newEpoch,
             inviterIdentity = localIdentityId,
-            members = rosterSnapshot
+            members = rosterSnapshot,
+            rejoin = rejoin
         )
         val inviteBytes = GroupProtocolCodec.encodeInvite(invitePayload)
         // Existing members receive the joined event at the same epoch.
@@ -651,11 +672,13 @@ class GroupService(
             memberIdentity = contact.remoteIdentityId,
             role = role,
             epoch = newEpoch,
-            actorIdentity = localIdentityId
+            actorIdentity = localIdentityId,
+            rejoin = rejoin
         )
         val joinedBytes = GroupProtocolCodec.encodeJoined(joinedPayload)
         val existingPeers = allMembers.filter {
-            it.memberIdentityId != localIdentityId && it.memberIdentityId != contact.remoteIdentityId
+            it.state == GroupMemberState.ACTIVE.name &&
+                it.memberIdentityId != localIdentityId && it.memberIdentityId != contact.remoteIdentityId
         }
 
         val targets = listOf(
@@ -980,6 +1003,7 @@ class GroupService(
         pendingDeliveries.forEach { delivery ->
             try {
                 val message = messageDao.getById(delivery.logicalMessageId) ?: return@forEach
+                if (message.type != MessageType.TEXT.name) return@forEach
                 val group = groupDao.getByConversationId(message.conversationId) ?: return@forEach
                 val payloadBytes = message.body?.toByteArray(Charsets.UTF_8) ?: return@forEach
 

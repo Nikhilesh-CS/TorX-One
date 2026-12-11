@@ -14,7 +14,7 @@ class ConnectionUxTest {
             val state = requireNotNull(ConnectionUxPresentation.terminalOrderedHead(status, 1))
             assertEquals("Delivery blocked · repair required", state.first)
             assertTrue(state.second.contains(status.lowercase()))
-            assertTrue(state.second.contains("does not reset"))
+            assertTrue(state.second.contains("until the peer confirms the ordered head"))
             // Even a mismatched restored message status must not offer a retry
             // which cannot resume its terminal ordered delivery.
             val info = MessageInfoPresentation.from(message(), listOf(terminal))
@@ -118,7 +118,7 @@ class ConnectionUxTest {
         val state = ConnectionUxPresentation.create("Wi-Fi", true,
             listOf(ConnectionPathInfo("Tor", "Ready locally; peer route configured", true)), true, true, 0, false)
         assertEquals("Tor connected · peer unconfirmed", state.headline)
-        assertEquals("Identity marked verified locally; manual safety-number comparison not recorded", state.identity)
+        assertEquals("Pairwise safety number confirmed on this device", state.identity)
         assertTrue(state.detail.contains("peer route is configured"))
     }
 

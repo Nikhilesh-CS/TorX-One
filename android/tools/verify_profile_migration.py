@@ -16,7 +16,7 @@ def main():
     seed(db, old, "peer_tor_endpoints", {"relationship_id": "rel"})
     preserved = {entity["tableName"]: db.execute(f'SELECT * FROM "{entity["tableName"]}"').fetchall() for entity in old["entities"]}
     source = (ROOT / "android/app/src/main/java/com/torxone/app/data/TorXDatabase.kt").read_text(encoding="utf-8")
-    section = source.split("val MIGRATION_14_15 =", 1)[1].split("fun getInstance(", 1)[0]
+    section = source.split("val MIGRATION_14_15 =", 1)[1].split("val MIGRATION_15_16 =", 1)[0]
     statements = re.findall(r'db\.execSQL\("([^"\n]*)"\)', section)
     assert len(statements) == 2
     for sql in statements:

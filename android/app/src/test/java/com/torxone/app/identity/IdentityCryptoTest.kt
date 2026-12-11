@@ -5,6 +5,15 @@ import org.junit.Test
 
 class IdentityCryptoTest {
 
+    @Test fun pairwiseSafetyNumberIsReciprocalAndKeyBound() {
+        val alice = ByteArray(32) { 1 }
+        val bob = ByteArray(32) { 2 }
+        val rotatedBob = ByteArray(32) { 3 }
+        val binding = IdentityCrypto.safetyNumberBinding(alice, bob)
+        org.junit.Assert.assertEquals(binding, IdentityCrypto.safetyNumberBinding(bob, alice))
+        org.junit.Assert.assertNotEquals(binding, IdentityCrypto.safetyNumberBinding(alice, rotatedBob))
+    }
+
     @Test
     fun testEd25519KeyPairGenerationAndKeySizes() {
         val keyPair1 = IdentityCrypto.generateEd25519KeyPair()

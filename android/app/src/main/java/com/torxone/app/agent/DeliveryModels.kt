@@ -50,6 +50,8 @@ enum class DeliveryStatus {
  * Priority levels for outbox items (Phase 27).
  */
 object DeliveryPriority {
+    const val ACK = 30
+    const val CONTROL = 25
     const val HIGH = 20    // Critical receipts, ACKs, call signaling
     const val NORMAL = 10  // Chat messages
     const val LOW = 0      // Best-effort signals

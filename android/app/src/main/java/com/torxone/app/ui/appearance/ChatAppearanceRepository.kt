@@ -12,6 +12,7 @@ import kotlinx.coroutines.withContext
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.flow.flowOf
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
@@ -28,20 +29,33 @@ class ChatAppearanceRepository(context: Context, preferenceStore: DataStore<Pref
     private val defaultKey = stringPreferencesKey("default_v1")
     val assets = WallpaperAssetStorage(this.context)
     fun observeDefault(): Flow<ChatAppearance> = store.data.map { AppearanceCodec.decode(it[defaultKey]) }
-    fun observeConversation(id: String, legacyFlow: Flow<ConversationAppearanceEntity?>): Flow<ResolvedChatAppearance> =
-        combine(store.data, legacyFlow) { prefs, legacy -> AppearanceCodec.resolve(prefs[key(id)], AppearanceCodec.decode(prefs[defaultKey]), legacy) }
+    fun observeConversation(id: String, legacyFlow: Flow<ConversationAppearanceEntity?>,
+        sharedFlow: Flow<ResolvedChatAppearance?> = flowOf(null)): Flow<ResolvedChatAppearance> =
+        combine(store.data, legacyFlow, sharedFlow) { prefs, legacy, shared ->
+            AppearanceCodec.resolve(prefs[key(id)], AppearanceCodec.decode(prefs[defaultKey]), legacy, shared)
+        }
     suspend fun setDefault(config: ChatAppearance) = writes.withLock {
         val safe = checked(config)
         store.edit { it[defaultKey] = AppearanceCodec.encode(safe) }
     }
     suspend fun setOverride(id: String, config: ChatAppearance) = writes.withLock {
         val safe = checked(config)
-        store.edit { it[key(id)] = AppearanceCodec.encodeRecord(AppearanceRecord(config = safe)) }
+        store.edit { it[key(id)] = AppearanceCodec.encodeRecord(AppearanceRecord(config = safe, preferLocal = true)) }
     }
     suspend fun useDefault(id: String) = writes.withLock {
         // Explicit inheritance prevents a legacy Room override resurfacing.
-        store.edit { it[key(id)] = AppearanceCodec.encodeRecord(AppearanceRecord(inherit = true)) }
+        store.edit { it[key(id)] = AppearanceCodec.encodeRecord(AppearanceRecord(inherit = true, preferLocal = true)) }
     }
+    suspend fun followShared(id: String) = writes.withLock {
+        store.edit { prefs ->
+            val key = key(id)
+            val record = AppearanceCodec.record(prefs[key])
+            if (record?.version == 1 && record.preferLocal) {
+                prefs[key] = AppearanceCodec.encodeRecord(record.copy(preferLocal = false))
+            }
+        }
+    }
+
     suspend fun discardDraftAsset(id: String) = writes.withLock {
         if (id !in referenced(store.data.first())) withContext(Dispatchers.IO) { assets.delete(id) }
     }

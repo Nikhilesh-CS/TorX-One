@@ -6,6 +6,7 @@ import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.foundation.isSystemInDarkTheme
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.text.selection.SelectionContainer
@@ -37,7 +38,25 @@ class PrivateServerActivity : ComponentActivity() {
         if (prefs == null || transport == null) { finish(); return }
         lifecycleScope.launch {
             if (app.settingsRepository.isAppLockedNow()) { finish(); return@launch }
-            setContent { TorXOneTheme { PrivateServerSettings(app, prefs, transport) { finish() } } }
+            setContent {
+                val themeMode by app.settingsRepository.themeMode.collectAsState(initial = "SYSTEM")
+                val themeSource by app.settingsRepository.themeSource.collectAsState(initial = "TORX")
+                val accentId by app.settingsRepository.accentId.collectAsState(initial = "SAGE")
+                val fontSize by app.settingsRepository.fontSize.collectAsState(initial = "MEDIUM")
+                val dark = when (themeMode) {
+                    "DARK" -> true
+                    "LIGHT" -> false
+                    else -> isSystemInDarkTheme()
+                }
+                TorXOneTheme(
+                    darkTheme = dark,
+                    dynamicColor = themeSource == "SYSTEM",
+                    accentId = accentId,
+                    fontSize = fontSize
+                ) {
+                    PrivateServerSettings(app, prefs, transport) { finish() }
+                }
+            }
         }
     }
     override fun onResume() {

@@ -31,7 +31,7 @@ interface VoiceNoteRecorder {
     val isRecording: Boolean
     val amplitudeFlow: StateFlow<Float>
     fun startRecording(): Boolean
-    fun stopRecording(): VoiceRecordingResult?
+    suspend fun stopRecording(): VoiceRecordingResult?
     fun cancelRecording()
 }
 
@@ -61,6 +61,7 @@ class RealVoiceNoteRecorder(
     override var isRecording: Boolean = false
         private set
 
+    private var finishing = false
     private var audioRecord: AudioRecord? = null
     private var recordingJob: Job? = null
     private val scope = CoroutineScope(Dispatchers.IO + SupervisorJob())
@@ -71,6 +72,7 @@ class RealVoiceNoteRecorder(
     private val waveformAmplitudes = mutableListOf<Byte>()
     private var startTimeMs: Long = 0L
 
+    @Synchronized
     @SuppressLint("MissingPermission")
     override fun startRecording(): Boolean {
         if (ContextCompat.checkSelfPermission(context, android.Manifest.permission.RECORD_AUDIO)
@@ -80,7 +82,7 @@ class RealVoiceNoteRecorder(
             return false
         }
 
-        if (isRecording) {
+        if (isRecording || finishing) {
             Log.w(TAG, "Recording already in progress")
             return false
         }
@@ -108,13 +110,13 @@ class RealVoiceNoteRecorder(
                 return false
             }
 
+            audioRecord = record
             val pcmFile = java.io.File.createTempFile("voice_note_pcm_", ".tmp", context.cacheDir)
             tempPcmFile = pcmFile
             fileOutputStream = java.io.FileOutputStream(pcmFile)
             bytesWritten = 0L
             waveformAmplitudes.clear()
             startTimeMs = System.currentTimeMillis()
-            audioRecord = record
             isRecording = true
 
             record.startRecording()
@@ -131,7 +133,7 @@ class RealVoiceNoteRecorder(
                         break
                     }
 
-                    val readShorts = record.read(buffer, 0, buffer.size)
+                    val readShorts = record.read(buffer, 0, buffer.size, AudioRecord.READ_NON_BLOCKING)
                     if (readShorts > 0) {
                         // 1. Convert shorts to 16-bit little-endian bytes and stream to temporary file
                         var sumSquares = 0.0
@@ -164,6 +166,8 @@ class RealVoiceNoteRecorder(
                     } else if (readShorts < 0) {
                         Log.e(TAG, "Error reading from AudioRecord")
                         break
+                    } else {
+                        delay(10)
                     }
                 }
             }
@@ -177,70 +181,46 @@ class RealVoiceNoteRecorder(
         }
     }
 
-    override fun stopRecording(): VoiceRecordingResult? {
-        if (!isRecording) return null
-        val duration = System.currentTimeMillis() - startTimeMs
-        isRecording = false
-
-        runBlocking {
-            try {
-                recordingJob?.cancelAndJoin()
-            } catch (_: Exception) {}
-        }
-        try {
-            audioRecord?.stop()
-        } catch (e: Exception) {
-            Log.w(TAG, "Error stopping AudioRecord")
-        }
-
-        synchronized(this) {
-            try {
-                fileOutputStream?.flush()
-                fileOutputStream?.close()
-            } catch (_: Exception) {}
-            fileOutputStream = null
-        }
-
-        val pcmFile = tempPcmFile
-        val rawPcm = try {
-            if (pcmFile != null && pcmFile.exists()) pcmFile.readBytes() else ByteArray(0)
-        } catch (e: Exception) {
-            Log.e(TAG, "Failed to read PCM temp file")
-            ByteArray(0)
-        }
-
-        cleanup()
-
-        if (rawPcm.isEmpty() || duration < 500) {
-            Log.w(TAG, "Recording too short or empty")
-            return null
-        }
-
-        // Build standard 44-byte WAV header + PCM audio
-        val wavData = wrapPcmInWav(rawPcm, sampleRate)
-
-        // Resample waveform amplitudes to standard 32 bars
-        val waveform = resampleWaveform(waveformAmplitudes, VoiceNoteHelper.DEFAULT_WAVEFORM_BAR_COUNT)
-
-        Log.i(TAG, "Voice note recording complete")
-        return VoiceRecordingResult(
-            audioData = wavData,
-            durationMs = duration,
-            waveform = waveform
-        )
+    override suspend fun stopRecording(): VoiceRecordingResult? {
+        val finishing = finishRecording(keep = true) ?: return null
+        return withTimeoutOrNull(2_000) { finishing.await() }
     }
 
     override fun cancelRecording() {
-        if (!isRecording) return
+        finishRecording(keep = false)
+    }
+
+    @Synchronized
+    private fun finishRecording(keep: Boolean): Deferred<VoiceRecordingResult?>? {
+        if (!isRecording || finishing) return null
+        val duration = System.currentTimeMillis() - startTimeMs
+        val reader = recordingJob
         isRecording = false
-        recordingJob?.cancel()
-        try {
-            audioRecord?.stop()
-        } catch (e: Exception) {
-            Log.w(TAG, "Error stopping AudioRecord on cancel")
+        finishing = true
+        return scope.async {
+            try {
+                runCatching { audioRecord?.stop() }
+                reader?.cancelAndJoin()
+                if (!keep || duration < 500) return@async null
+                fileOutputStream?.close()
+                fileOutputStream = null
+                val pcm = tempPcmFile?.readBytes() ?: return@async null
+                if (pcm.isEmpty()) return@async null
+                VoiceRecordingResult(wrapPcmInWav(pcm, sampleRate), duration,
+                    resampleWaveform(waveformAmplitudes, VoiceNoteHelper.DEFAULT_WAVEFORM_BAR_COUNT))
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (_: Exception) {
+                Log.w(TAG, "Could not finish voice recording")
+                null
+            } finally {
+                synchronized(this@RealVoiceNoteRecorder) {
+                    cleanup()
+                    recordingJob = null
+                    finishing = false
+                }
+            }
         }
-        cleanup()
-        Log.i(TAG, "Voice note recording cancelled")
     }
 
     private fun cleanup() {

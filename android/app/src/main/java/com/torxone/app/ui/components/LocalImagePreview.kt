@@ -20,7 +20,7 @@ object LocalImagePreview {
         if (maxDimension <= 0) return null
         val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
         open()?.use { BitmapFactory.decodeStream(it, null, bounds) }
-        if (bounds.outWidth <= 0 || bounds.outHeight <= 0) return null
+        if (!validDimensions(bounds)) return null
         var sample = 1
         while (bounds.outWidth / sample > maxDimension || bounds.outHeight / sample > maxDimension) sample *= 2
         val options = BitmapFactory.Options().apply { inSampleSize = sample }
@@ -66,8 +66,21 @@ object LocalImagePreview {
         }
         return null
     }
-    fun thumbnail(bytes: ByteArray): ByteArray? {
-        var bitmap = decode({ ByteArrayInputStream(bytes) }, THUMBNAIL_DIMENSION) ?: return null
+    private fun validDimensions(bounds: BitmapFactory.Options): Boolean =
+        bounds.outWidth in 1..16_384 && bounds.outHeight in 1..16_384 &&
+            bounds.outWidth.toLong() * bounds.outHeight <= 64_000_000
+
+    fun attachmentThumbnail(file: File): ByteArray? {
+        val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+        BitmapFactory.decodeFile(file.absolutePath, bounds)
+        require(validDimensions(bounds)) { "Photo format or image dimensions are unsupported" }
+        return thumbnail { file.inputStream() }
+    }
+
+    fun thumbnail(bytes: ByteArray): ByteArray? = thumbnail { ByteArrayInputStream(bytes) }
+
+    private fun thumbnail(open: () -> InputStream): ByteArray? {
+        var bitmap = decode(open, THUMBNAIL_DIMENSION) ?: return null
         try {
             while (true) {
                 for (quality in listOf(80, 65, 50, 35, 20)) {

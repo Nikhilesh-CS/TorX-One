@@ -17,6 +17,8 @@ data class GroupMemberSnapshot(
 /**
  * Payload sent inside a pairwise Double Ratchet envelope for GROUP_CREATE or GROUP_MEMBER_INVITE.
  */
+data class GroupRejoinProof(val removalEpoch: Long, val previousEpoch: Long)
+
 data class GroupInvitePayload(
     val groupId: String,
     val title: String,
@@ -24,7 +26,8 @@ data class GroupInvitePayload(
     val creatorIdentity: String,
     val epoch: Long,
     val inviterIdentity: String,
-    val members: List<GroupMemberSnapshot>
+    val members: List<GroupMemberSnapshot>,
+    val rejoin: GroupRejoinProof? = null
 )
 
 /**
@@ -35,7 +38,8 @@ data class GroupMemberJoinedPayload(
     val memberIdentity: String,
     val role: GroupMemberRole,
     val epoch: Long,
-    val actorIdentity: String
+    val actorIdentity: String,
+    val rejoin: GroupRejoinProof? = null
 )
 
 /**

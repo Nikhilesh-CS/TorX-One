@@ -66,6 +66,8 @@ class TorXOneApplication : Application() {
     lateinit var appVisibilityTracker: com.torxone.app.notifications.AppVisibilityTracker
         private set
 
+    lateinit var peerControl: com.torxone.app.connection.PeerControlService
+        private set
     lateinit var notificationManager: com.torxone.app.notifications.TorXNotificationManager
         private set
 
@@ -369,6 +371,12 @@ class TorXOneApplication : Application() {
             agent = agent
         )
 
+        peerControl = com.torxone.app.connection.PeerControlService(
+            connectionManager, database.contactDao(), database.featureDao(), database.outboxDao(),
+            relationshipSendCoordinator, agent, ::getLocalIdentityId,
+            transaction = { block -> database.withTransaction { block() } }
+        )
+
         // 7b. Media Service & Handler
         mediaService = com.torxone.app.media.MediaService(
             context = this,
@@ -402,6 +410,7 @@ class TorXOneApplication : Application() {
             ),
             groupMessageDeliveryDao = database.groupMessageDeliveryDao(),
             groupDao = database.groupDao(),
+            groupMemberDao = database.groupMemberDao(),
             localMessageStateDao = database.localMessageStateDao(),
             securityPolicyService = securityPolicyService,
             onMissingChunks = { relationship ->
@@ -415,6 +424,7 @@ class TorXOneApplication : Application() {
 
         // 7c. Group Service & Handler
         groupService = com.torxone.app.groups.GroupService(
+            peerControl = peerControl,
             featureDao = database.featureDao(),
             groupDao = database.groupDao(),
             groupMemberDao = database.groupMemberDao(),
@@ -531,11 +541,18 @@ class TorXOneApplication : Application() {
             transactionRunner = { block -> database.withTransaction { block() } },
             onBootstrapConfirmed = { torRouteManager.remove("invite-$it") }
         )
+        val chatAppearanceRepository = com.torxone.app.ui.appearance.ChatAppearanceRepository(this) {
+            database.sharedChatThemeDao().assetReferences().toSet()
+        }
         sharedChatThemeService = com.torxone.app.themes.SharedChatThemeService(this, database,
             connectionManager, relationshipSendCoordinator, mediaService, chatReceiver,
             { getLocalIdentityId() }, { settingsRepository.accentId.first() },
-            { !settingsRepository.isAppLockedNow() })
+            { !settingsRepository.isAppLockedNow() },
+            onRemoteThemeApplied = { conversationId -> chatAppearanceRepository.followShared(conversationId) })
+        val incomingNotifications = com.torxone.app.notifications.IncomingNotificationQueue(database.incomingNotificationDao(), notificationManager, applicationScope)
         val incomingDispatcher = IncomingDispatcher(
+            incomingNotifications = incomingNotifications,
+            peerControl = peerControl,
             sharedChatThemeService = sharedChatThemeService,
             securityPolicyService = securityPolicyService,
             profileAvatarContext = this,
@@ -883,8 +900,42 @@ class TorXOneApplication : Application() {
                         agent.triggerImmediateRetry()
                         applicationScope.launch { mediaService.recoverDeliveryPath() }
                     },
-                    closeIncoming = { onionEndpointManager.closePeerConnections() }
+                    closeIncoming = { onionEndpointManager.closePeerConnections() },
+                    onValidatedNetworkAvailable = {
+                        torBootstrapManager.onNetworkAvailable()
+                        if (com.torxone.app.ui.permissions.PermissionHelper.arePermissionsGranted(
+                                this@TorXOneApplication,
+                                com.torxone.app.ui.permissions.PermissionHelper.getNearbyPermissions()
+                            )
+                        ) {
+                            nearbyTransport.retryIfNeeded()
+                        }
+                    }
                 ).start()
+                androidx.core.content.ContextCompat.registerReceiver(
+                    this@TorXOneApplication,
+                    object : android.content.BroadcastReceiver() {
+                        override fun onReceive(context: android.content.Context?, intent: android.content.Intent?) {
+                            if (intent?.action == android.bluetooth.BluetoothAdapter.ACTION_STATE_CHANGED &&
+                                intent.getIntExtra(android.bluetooth.BluetoothAdapter.EXTRA_STATE, -1) ==
+                                    android.bluetooth.BluetoothAdapter.STATE_ON &&
+                                com.torxone.app.ui.permissions.PermissionHelper.arePermissionsGranted(
+                                    this@TorXOneApplication,
+                                    com.torxone.app.ui.permissions.PermissionHelper.getNearbyPermissions()
+                                )
+                            ) {
+                                nearbyTransport.retryIfNeeded()
+                                applicationScope.launch {
+                                    runCatching { torXRadioManager.start() }.onFailure {
+                                        if (it is kotlinx.coroutines.CancellationException) throw it
+                                    }
+                                }
+                            }
+                        }
+                    },
+                    android.content.IntentFilter(android.bluetooth.BluetoothAdapter.ACTION_STATE_CHANGED),
+                    androidx.core.content.ContextCompat.RECEIVER_NOT_EXPORTED
+                )
                 applicationScope.launch {
                     torController.state.collect { state ->
                         if (state is com.torxone.app.transport.tor.TorConnectionState.Ready) {
@@ -920,6 +971,13 @@ class TorXOneApplication : Application() {
                 mediaService.recoverPendingTransfersOnStartup()
                 groupService.recoverPendingFanout()
                 recoverIncompleteBootstraps()
+                try {
+                    incomingNotifications.drain()
+                } catch (cancelled: kotlinx.coroutines.CancellationException) {
+                    throw cancelled
+                } catch (_: Exception) {
+                    android.util.Log.w("TorXOneApplication", "Notification recovery deferred")
+                }
 
                 // Anchor Tor, Nearby, and outbox processing to a sticky foreground
                 // service after every successful process initialization.
@@ -1065,6 +1123,9 @@ class TorXOneApplication : Application() {
             override suspend fun getPendingItems(): List<DeliveryItem> {
                 return dao.getPending().map { it.toDeliveryItem() }
             }
+
+            override suspend fun countAcknowledgments(relationshipId: String): Int =
+                dao.countAcknowledgments(relationshipId)
 
             override suspend fun getByDeliveryId(deliveryId: String): DeliveryItem? =
                 dao.getByDeliveryId(deliveryId)?.toDeliveryItem()

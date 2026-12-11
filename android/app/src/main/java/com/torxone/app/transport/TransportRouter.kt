@@ -18,6 +18,7 @@ class TransportRouter(
     private val breaker: TorCircuitBreaker = TorCircuitBreaker()
 ) {
     private val transports = ConcurrentHashMap<TransportType, Transport>()
+    private val controlBreaker = TorCircuitBreaker()
     @Volatile var preferPrivateServer: Boolean = false
     private val _routingEvents = MutableSharedFlow<RoutingEvent>(extraBufferCapacity = 64)
     val routingEvents: SharedFlow<RoutingEvent> = _routingEvents.asSharedFlow()
@@ -28,11 +29,18 @@ class TransportRouter(
     fun getTransport(type: TransportType): Transport? = transports[type]
     private fun key(destination: TransportDestination) = destination.relationshipId ?: "bootstrap:${destination.address}"
 
+    private fun circuit(destination: TransportDestination) = if (destination.deliveryControl) controlBreaker else breaker
+
     fun resetRelationship(relationshipId: String) {
         breaker.reset(relationshipId)
-        (transports[TransportType.TOR] as? RecoverableTransport)?.invalidate(TransportDestination("", relationshipId = relationshipId))
+        controlBreaker.reset(relationshipId)
+        invalidateRelationship(TransportDestination("", relationshipId = relationshipId))
+        invalidateRelationship(TransportDestination("", relationshipId = relationshipId, deliveryControl = true))
     }
-    fun resetTorHealth() { breaker.resetAll() }
+    fun resetTorHealth() {
+        breaker.resetAll()
+        controlBreaker.resetAll()
+    }
     fun invalidateRelationship(destination: TransportDestination) {
         (transports[TransportType.TOR] as? RecoverableTransport)?.invalidate(destination)
     }
@@ -40,15 +48,16 @@ class TransportRouter(
         // A missing receipt on another transport does not invalidate a healthy Tor stream.
         // Unknown attribution after restart remains conservative: retire that peer's stale stream.
         if (acceptedTransport == null || acceptedTransport == TransportType.TOR) invalidateRelationship(destination)
-        if (acceptedTransport == TransportType.TOR) breaker.missingAck(key(destination))
+        if (acceptedTransport == TransportType.TOR) circuit(destination).missingAck(key(destination))
     }
-    fun onAuthenticatedAck(destination: TransportDestination) { breaker.reset(key(destination)) }
+    fun onAuthenticatedAck(destination: TransportDestination) { circuit(destination).reset(key(destination)) }
 
     suspend fun send(destination: TransportDestination, payload: ByteArray): TransportResult =
         withTimeoutOrNull(attemptMs) { route(destination, payload) }
             ?: TransportResult.Failed(TransportType.TOR, "Delivery attempt deadline")
 
     private suspend fun route(destination: TransportDestination, payload: ByteArray): TransportResult {
+        val circuit = circuit(destination)
         val fake = transports[TransportType.FAKE]
         val order = listOf(
             TransportType.TOR, TransportType.NEARBY, TransportType.WIFI_DIRECT, TransportType.WIFI_HALOW,
@@ -60,7 +69,7 @@ class TransportRouter(
         var lastType = TransportType.TOR
         for (candidate in candidates) {
             lastType = candidate.type
-            val permit = if (candidate.type == TransportType.TOR) breaker.acquire(key(destination)) else null
+            val permit = if (candidate.type == TransportType.TOR) circuit.acquire(key(destination)) else null
             if (candidate.type == TransportType.TOR && permit == null) {
                 lastFailure = "Peer Tor circuit cooling down"
                 _routingEvents.tryEmit(RoutingEvent.Skipped(destination.address, candidate.type, lastFailure))
@@ -90,14 +99,18 @@ class TransportRouter(
                 }
                 when (result) {
                     is TransportResult.Accepted -> {
-                        permit?.let { breaker.accepted(it); resolvedPermit = true }
+                        permit?.let {
+                            if (destination.deliveryControl) circuit.reset(key(destination))
+                            else circuit.accepted(it)
+                            resolvedPermit = true
+                        }
                         DeliveryDiagnostics.forDestination("transport_accepted", destination, candidate.type,
                             elapsedMs = (System.nanoTime() - started) / 1_000_000)
                         _routingEvents.tryEmit(RoutingEvent.Accepted(destination.address, candidate.type))
                         return result
                     }
                     is TransportResult.Failed -> {
-                        permit?.let { breaker.failed(it); resolvedPermit = true }
+                        permit?.let { circuit.failed(it); resolvedPermit = true }
                         lastFailure = result.error
                         _routingEvents.tryEmit(RoutingEvent.FailedOver(destination.address, candidate.type, result.error))
                     }
@@ -107,10 +120,10 @@ class TransportRouter(
                 throw cancelled
             } catch (_: Exception) {
                 (candidate as? RecoverableTransport)?.invalidate(destination)
-                permit?.let { breaker.failed(it); resolvedPermit = true }
+                permit?.let { circuit.failed(it); resolvedPermit = true }
                 lastFailure = "Transport failure"
                 _routingEvents.tryEmit(RoutingEvent.FailedOver(destination.address, candidate.type, lastFailure))
-            } finally { if (!resolvedPermit) permit?.let(breaker::abandon) }
+            } finally { if (!resolvedPermit) permit?.let(circuit::abandon) }
         }
         return TransportResult.Failed(lastType, lastFailure)
     }

@@ -1,5 +1,9 @@
 package com.torxone.app.media
 
+import org.bouncycastle.crypto.engines.AESEngine
+import org.bouncycastle.crypto.modes.GCMBlockCipher
+import org.bouncycastle.crypto.params.AEADParameters
+import org.bouncycastle.crypto.params.KeyParameter
 import java.io.File
 import java.io.IOException
 import java.io.InputStream
@@ -138,27 +142,7 @@ object MediaCrypto {
         outputStream.write(iv)
         digest.update(iv)
 
-        val cipher = Cipher.getInstance(CIPHER_ALGORITHM)
-        val keySpec = SecretKeySpec(key, KEY_ALGORITHM)
-        val gcmSpec = GCMParameterSpec(GCM_TAG_LENGTH_BITS, iv)
-        cipher.init(Cipher.ENCRYPT_MODE, keySpec, gcmSpec)
-
-        val buffer = ByteArray(64 * 1024)
-        var bytesRead: Int
-        while (inputStream.read(buffer).also { bytesRead = it } != -1) {
-            val chunkCipher = cipher.update(buffer, 0, bytesRead)
-            if (chunkCipher != null && chunkCipher.isNotEmpty()) {
-                outputStream.write(chunkCipher)
-                digest.update(chunkCipher)
-            }
-        }
-
-        val finalBytes = cipher.doFinal()
-        if (finalBytes != null && finalBytes.isNotEmpty()) {
-            outputStream.write(finalBytes)
-            digest.update(finalBytes)
-        }
-        outputStream.flush()
+        streamGcm(true, key, iv, inputStream, outputStream, digest)
 
         val hashBytes = digest.digest()
         val sb = StringBuilder(hashBytes.size * 2)
@@ -190,25 +174,30 @@ object MediaCrypto {
             readIv += count
         }
 
-        val cipher = Cipher.getInstance(CIPHER_ALGORITHM)
-        val keySpec = SecretKeySpec(key, KEY_ALGORITHM)
-        val gcmSpec = GCMParameterSpec(GCM_TAG_LENGTH_BITS, iv)
-        cipher.init(Cipher.DECRYPT_MODE, keySpec, gcmSpec)
+        streamGcm(false, key, iv, inputStream, outputStream)
+    }
 
-        val buffer = ByteArray(64 * 1024)
-        var bytesRead: Int
-        while (inputStream.read(buffer).also { bytesRead = it } != -1) {
-            val chunkPlain = cipher.update(buffer, 0, bytesRead)
-            if (chunkPlain != null && chunkPlain.isNotEmpty()) {
-                outputStream.write(chunkPlain)
-            }
+    private fun streamGcm(
+        encrypting: Boolean, key: ByteArray, iv: ByteArray,
+        input: InputStream, output: OutputStream, digest: MessageDigest? = null
+    ) {
+        // Some platform Cipher providers accumulate an entire GCM record internally.
+        // This implementation emits bounded blocks while preserving the existing wire format.
+        val cipher = GCMBlockCipher.newInstance(AESEngine.newInstance())
+        cipher.init(encrypting, AEADParameters(KeyParameter(key), GCM_TAG_LENGTH_BITS, iv))
+        val inputBuffer = ByteArray(64 * 1024)
+        val outputBuffer = ByteArray(inputBuffer.size + 32)
+        var read = input.read(inputBuffer)
+        while (read >= 0) {
+            val written = cipher.processBytes(inputBuffer, 0, read, outputBuffer, 0)
+            output.write(outputBuffer, 0, written)
+            digest?.update(outputBuffer, 0, written)
+            read = input.read(inputBuffer)
         }
-
-        val finalPlain = cipher.doFinal()
-        if (finalPlain != null && finalPlain.isNotEmpty()) {
-            outputStream.write(finalPlain)
-        }
-        outputStream.flush()
+        val written = cipher.doFinal(outputBuffer, 0)
+        output.write(outputBuffer, 0, written)
+        digest?.update(outputBuffer, 0, written)
+        output.flush()
     }
 
     /**

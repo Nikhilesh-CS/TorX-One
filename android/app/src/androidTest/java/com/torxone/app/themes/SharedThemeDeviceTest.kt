@@ -71,13 +71,20 @@ class SharedThemeDeviceTest {
         val name = "theme-migration-${UUID.randomUUID()}.db"
         fun open(migrate: Boolean): TorXDatabase {
             val builder = Room.databaseBuilder(context, TorXDatabase::class.java, name)
-            if (migrate) builder.addMigrations(TorXDatabase.MIGRATION_20_21)
+            if (migrate) builder.addMigrations(TorXDatabase.MIGRATION_20_21, TorXDatabase.MIGRATION_21_22)
             return builder.build()
         }
         try {
             open(false).let { db -> try { seed(db) } finally { db.close() } }
             SQLiteDatabase.openDatabase(context.getDatabasePath(name).path, null, SQLiteDatabase.OPEN_READWRITE).use { raw ->
-                raw.execSQL("DROP TABLE shared_chat_theme"); raw.version = 20
+                raw.execSQL("DROP TABLE shared_chat_theme")
+                raw.execSQL("DROP TABLE incoming_notifications")
+                raw.execSQL("CREATE TABLE old_processed (envelope_id TEXT NOT NULL PRIMARY KEY, logical_message_id TEXT NOT NULL, processed_at INTEGER NOT NULL)")
+                raw.execSQL("INSERT INTO old_processed SELECT envelope_id, logical_message_id, processed_at FROM processed_envelopes")
+                raw.execSQL("DROP TABLE processed_envelopes")
+                raw.execSQL("ALTER TABLE old_processed RENAME TO processed_envelopes")
+                raw.execSQL("CREATE INDEX index_processed_envelopes_logical_message_id ON processed_envelopes(logical_message_id)")
+                raw.version = 20
             }
             open(true).let { db -> try {
                 assertNotNull(db.conversationDao().getById("receiver-local"))

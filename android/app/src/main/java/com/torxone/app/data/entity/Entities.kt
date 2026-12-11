@@ -284,7 +284,10 @@ data class ProcessedEnvelopeEntity(
     val logicalMessageId: String,
 
     @ColumnInfo(name = "processed_at")
-    val processedAt: Long = System.currentTimeMillis()
+    val processedAt: Long = System.currentTimeMillis(),
+    @ColumnInfo(name = "relationship_id", defaultValue = "NULL") val relationshipId: String? = null,
+    @ColumnInfo(name = "application_sequence", defaultValue = "NULL") val applicationSequence: Long? = null,
+    @ColumnInfo(name = "receipt_requested", defaultValue = "1") val receiptRequested: Boolean = true
 )
 
 /**

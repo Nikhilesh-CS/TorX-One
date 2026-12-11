@@ -652,4 +652,64 @@ class NearbyTransportTest {
         // Verify route restored to READY
         assertTrue("Route must be READY again after reconnect", transportAlice.directRouteTable.isReady(relationshipId))
     }
+
+    @Test
+    fun testRetryIfNeededRecoversAfterRadioFailure() = runBlocking {
+        var allowRadios = false
+        var advertiseCalls = 0
+        var discoverCalls = 0
+        val network = TestNearbyNetwork()
+        val backing = SimulatedNearbyAdapter("ep-recover", network)
+        val adapter = object : NearbyConnectionsAdapter by backing {
+            override fun startAdvertising(
+                endpointName: String,
+                serviceId: String,
+                callback: ConnectionLifecycleCallback,
+                onResult: (Boolean) -> Unit
+            ) {
+                advertiseCalls++
+                backing.isAdvertising = allowRadios
+                onResult(allowRadios)
+            }
+
+            override fun startDiscovery(
+                serviceId: String,
+                callback: EndpointDiscoveryCallback,
+                onResult: (Boolean) -> Unit
+            ) {
+                discoverCalls++
+                backing.isDiscovering = allowRadios
+                onResult(allowRadios)
+            }
+        }
+        var nowMs = 10_000L
+        val transport = NearbyTransport(
+            context = DummyContext(),
+            incomingTransportHub = IncomingTransportHub(),
+            adapter = adapter,
+            clock = { nowMs }
+        )
+        transport.start()
+        assertFalse(backing.isAdvertising)
+        assertFalse(backing.isDiscovering)
+
+        // Immediate duplicate call right after start() is debounced cleanly
+        allowRadios = true
+        transport.retryIfNeeded()
+        assertFalse(backing.isAdvertising)
+        assertEquals(1, advertiseCalls)
+
+        nowMs += 5_000L
+        transport.retryIfNeeded()
+        assertTrue(backing.isAdvertising)
+        assertTrue(backing.isDiscovering)
+        assertEquals(2, advertiseCalls)
+        assertEquals(2, discoverCalls)
+
+        // Subsequent retry when both radios are already active is a no-op
+        transport.retryIfNeeded()
+        assertEquals(2, advertiseCalls)
+        assertEquals(2, discoverCalls)
+        transport.stop()
+    }
 }

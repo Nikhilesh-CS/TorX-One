@@ -3,6 +3,9 @@ package com.torxone.app.media
 import android.content.Context
 import android.util.Log
 import java.io.File
+import java.io.InputStream
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
 import java.io.RandomAccessFile
 import java.util.UUID
 
@@ -108,15 +111,50 @@ class MediaStorage(
      * Saves decrypted media bytes into app-private incoming directory.
      */
     fun saveIncomingFile(mediaId: String, fileName: String, data: ByteArray): File {
-        val destination = incomingFile(mediaId, fileName)
+        val destination = incomingFile(mediaId)
         destination.writeBytes(data)
         return destination
     }
 
-    fun incomingFile(mediaId: String, fileName: String): File {
-        val canonicalId = canonicalMediaId(mediaId)
-        val safeName = fileName.replace("[^a-zA-Z0-9._-]".toRegex(), "_")
-        return File(incomingDir, "${canonicalId}_$safeName")
+    fun incomingFile(mediaId: String): File = File(incomingDir, "${canonicalMediaId(mediaId)}.bin")
+
+    @Suppress("UNUSED_PARAMETER")
+    fun incomingFile(mediaId: String, fileName: String): File = incomingFile(mediaId)
+
+    private fun draftFile(messageId: String): File =
+        File(outgoingDir, "${canonicalMediaId(messageId)}.draft")
+
+    fun discardDraft(messageId: String) {
+        draftFile(messageId).delete()
+    }
+
+    suspend fun stageAttachment(messageId: String, open: () -> InputStream): File {
+        val staged = draftFile(messageId)
+        if (staged.isFile) return staged
+        val partial = File.createTempFile("draft-", ".part", outgoingDir)
+        try {
+            open().use { input ->
+                partial.outputStream().use { output ->
+                    val buffer = ByteArray(64 * 1024)
+                    var bytes = 0L
+                    while (true) {
+                        currentCoroutineContext().ensureActive()
+                        val count = input.read(buffer)
+                        if (count < 0) break
+                        bytes += count
+                        require(bytes <= 32L * 1024 * 1024) { "Attachment exceeds 32 MiB" }
+                        output.write(buffer, 0, count)
+                    }
+                    require(bytes > 0) { "Selected attachment is empty" }
+                    output.fd.sync()
+                }
+            }
+            currentCoroutineContext().ensureActive()
+            check(partial.renameTo(staged)) { "Could not stage the attachment" }
+            return staged
+        } finally {
+            partial.delete()
+        }
     }
 
     /**
@@ -134,21 +172,8 @@ class MediaStorage(
     fun cleanupTempTransfer(mediaId: String) {
         try {
             val file = getTempEncryptedFile(mediaId)
-            if (!file.exists()) return
-            var deleted = file.delete()
-            var retries = 0
-            while (!deleted && retries < 10) {
-                // On Windows, file handles or antivirus scanners may linger briefly.
-                // Retry with System.gc() hints to clear any lingering handles.
-                System.gc()
-                Thread.sleep(50)
-                deleted = file.delete()
-                retries++
-            }
-            if (!deleted) {
-                file.deleteOnExit()
-            }
-        } catch (e: Exception) {
+            if (file.exists() && !file.delete()) Log.w(TAG, "Temp transfer deletion deferred until cleanup")
+        } catch (_: Exception) {
             Log.w(TAG, "Failed to clean up temp transfer")
         }
     }
@@ -166,6 +191,10 @@ class MediaStorage(
      */
     fun cleanupOrphanTempTransfers(activeMediaIds: Set<String>) {
         try {
+            val oldDraft = System.currentTimeMillis() - 24L * 60 * 60 * 1000
+            outgoingDir.listFiles()?.filter {
+                it.extension in setOf("draft", "part") && it.lastModified() < oldDraft
+            }?.forEach { it.delete() }
             val files = tempTransfersDir.listFiles() ?: return
             for (file in files) {
                 val mediaId = file.name.removeSuffix(".enc")

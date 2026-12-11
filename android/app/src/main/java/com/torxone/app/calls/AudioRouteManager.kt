@@ -5,6 +5,7 @@ import android.media.AudioAttributes
 import android.media.AudioFocusRequest
 import android.media.AudioManager
 import android.media.AudioDeviceInfo
+import android.media.ToneGenerator
 import android.os.Build
 import android.util.Log
 
@@ -30,8 +31,10 @@ class AudioRouteManager(context: Context) {
     private val audioManager = context.getSystemService(Context.AUDIO_SERVICE) as AudioManager
     private var previousAudioMode: Int = AudioManager.MODE_NORMAL
     private var previousSpeakerState: Boolean = false
+    private var audioSessionActive = false
     private var focusRequest: AudioFocusRequest? = null
     private var hasAudioFocus = false
+    private var ringbackGenerator: ToneGenerator? = null
 
     enum class AudioRoute {
         EARPIECE,
@@ -41,13 +44,50 @@ class AudioRouteManager(context: Context) {
     }
 
     /**
+     * Play telecom ringback tone while an outgoing call is confirmed ringing on the peer.
+     */
+    fun startRingback(isSpeaker: Boolean = false) {
+        if (!audioSessionActive) {
+            previousAudioMode = audioManager.mode
+            previousSpeakerState = audioManager.isSpeakerphoneOn
+            audioSessionActive = true
+        }
+        requestAudioFocus()
+        audioManager.mode = AudioManager.MODE_IN_COMMUNICATION
+        setRoute(if (isSpeaker) AudioRoute.SPEAKER else AudioRoute.EARPIECE)
+        if (ringbackGenerator != null) return
+        ringbackGenerator = runCatching {
+            ToneGenerator(AudioManager.STREAM_VOICE_CALL, 75).apply {
+                startTone(ToneGenerator.TONE_SUP_RINGTONE)
+            }
+        }.onFailure {
+            Log.w(TAG, "Could not start outgoing ringback tone")
+        }.getOrNull()
+    }
+
+    /**
+     * Stop outgoing ringback tone without dropping communication mode if the call connected.
+     */
+    fun stopRingback() {
+        val generator = ringbackGenerator ?: return
+        ringbackGenerator = null
+        runCatching {
+            generator.stopTone()
+            generator.release()
+        }
+    }
+
+    /**
      * Configure audio for an active call.
      * Must be called when a call connects.
      */
     fun startCallAudio(isSpeaker: Boolean = false) {
-        // Save previous state
-        previousAudioMode = audioManager.mode
-        previousSpeakerState = audioManager.isSpeakerphoneOn
+        stopRingback()
+        if (!audioSessionActive) {
+            previousAudioMode = audioManager.mode
+            previousSpeakerState = audioManager.isSpeakerphoneOn
+            audioSessionActive = true
+        }
 
         // Request audio focus
         requestAudioFocus()
@@ -66,12 +106,16 @@ class AudioRouteManager(context: Context) {
      * MUST be called on every exit path.
      */
     fun stopCallAudio() {
+        stopRingback()
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
             audioManager.clearCommunicationDevice()
         }
-        audioManager.mode = previousAudioMode
-        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.S) {
-            audioManager.isSpeakerphoneOn = previousSpeakerState
+        if (audioSessionActive) {
+            audioManager.mode = previousAudioMode
+            if (Build.VERSION.SDK_INT < Build.VERSION_CODES.S) {
+                audioManager.isSpeakerphoneOn = previousSpeakerState
+            }
+            audioSessionActive = false
         }
         abandonAudioFocus()
         Log.i(TAG, "Call audio stopped. Mode restored")

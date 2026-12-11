@@ -32,7 +32,8 @@ data class ContactsUiState(
     val reopenedContact: ContactEntity? = null,
     val pendingEndpointUpdate: PeerEndpointUpdate? = null,
     val updatingEndpoint: Boolean = false,
-    val addingContact: Boolean = false
+    val addingContact: Boolean = false,
+    val repairRelationshipId: String? = null
 )
 
 data class PeerEndpointUpdate(
@@ -113,6 +114,19 @@ class ContactsViewModel(
     /**
      * Process scanned QR string.
      */
+    fun startPairingRepair(relationshipId: String) {
+        if (pairingJob?.isActive == true) return
+        scanJob?.cancel()
+        _uiState.update { it.copy(repairRelationshipId = relationshipId, pendingInviteValidation = null,
+            pendingEndpointUpdate = null, error = null) }
+    }
+
+    fun clearPairingRepair() {
+        if (_uiState.value.repairRelationshipId == null || pairingJob?.isActive == true) return
+        scanJob?.cancel()
+        _uiState.update { it.copy(repairRelationshipId = null, pendingInviteValidation = null, error = null) }
+    }
+
     fun onQrScanned(qrString: String) {
         if (endpointJob?.isActive == true || pairingJob?.isActive == true) return
         scanJob?.cancel()
@@ -131,6 +145,19 @@ class ContactsViewModel(
 
             when (result) {
                 is InviteValidationResult.Valid -> {
+                    val repairRelationship = _uiState.value.repairRelationshipId
+                    if (repairRelationship != null) {
+                        val contact = database.contactDao().getByRelationshipId(repairRelationship)
+                        if (contact == null || !contact.signingPublicKey.contentEquals(invite.identitySigningPublicKey) ||
+                            (contact.isRemoteIdentityKnown && contact.remoteIdentityId != invite.identityId)) {
+                            _uiState.update { it.copy(error = "This invite belongs to a different identity. Use a fresh QR from this same contact.") }
+                            return@launch
+                        }
+                        invite.torOnionAddress?.let { torRouteManager?.bind("invite-${invite.inviteId}", TorRoute(it)) }
+                        nearbyTransport?.registerScannedInvite(invite.inviteId)
+                        _uiState.update { it.copy(pendingInviteValidation = result, error = null) }
+                        return@launch
+                    }
                     val candidates = database.contactDao().getAll()
                         .filter { it.signingPublicKey.contentEquals(invite.identitySigningPublicKey) }
                         .map { contact ->
@@ -258,6 +285,13 @@ class ContactsViewModel(
                 val localIdentity = identityRepository.loadIdentity()
                     ?: throw IllegalStateException("Local identity not initialized")
 
+                val repairRelationship = _uiState.value.repairRelationshipId
+                if (repairRelationship != null) {
+                    val saved = database.contactDao().getByRelationshipId(repairRelationship)
+                    check(saved?.signingPublicKey?.contentEquals(valid.invite.identitySigningPublicKey) == true) {
+                        "The saved identity changed. Scan a fresh invite."
+                    }
+                }
                 val contactId = UUID.randomUUID().toString()
 
                 // 1. Establish pairwise relationship (3DH)
@@ -285,7 +319,7 @@ class ContactsViewModel(
                     relationshipId = bootstrap.relationship.relationshipId,
                     displayName = valid.invite.displayName,
                     signingPublicKey = valid.invite.identitySigningPublicKey,
-                    verificationState = "VERIFIED",
+                    verificationState = "UNVERIFIED",
                     conversationId = conversationId,
                     remoteIdentityId = valid.invite.identityId
                 )
@@ -376,7 +410,7 @@ class ContactsViewModel(
 
                 agent?.wake()
 
-                _uiState.update { it.copy(pendingInviteValidation = null) }
+                _uiState.update { it.copy(pendingInviteValidation = null, repairRelationshipId = null) }
                 onComplete(database.contactDao().getByRelationshipId(connection.relationshipId)?.conversationId ?: conversationId)
             } catch (e: Exception) {
                 if (e is CancellationException) throw e

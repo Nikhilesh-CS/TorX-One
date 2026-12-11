@@ -27,6 +27,8 @@ import com.torxone.app.transport.DeliveryDiagnostics
 import kotlinx.coroutines.*
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import java.io.ByteArrayInputStream
 import java.io.File
 import java.util.Base64
@@ -74,7 +76,8 @@ class MediaService(
     private val chunkRetryBaseMs: Long = 1_000L,
     private val onMissingChunks: (String) -> Unit = {},
     private val groupDao: GroupDao? = null,
-    private val localMessageStateDao: com.torxone.app.data.dao.LocalMessageStateDao? = null
+    private val localMessageStateDao: com.torxone.app.data.dao.LocalMessageStateDao? = null,
+    private val groupMemberDao: com.torxone.app.data.dao.GroupMemberDao? = null
 ) {
     companion object {
         const val DEFAULT_CHUNK_SIZE = 16 * 1024 // 16 KB chunks fit comfortably in framing
@@ -96,6 +99,104 @@ class MediaService(
     private val scope = CoroutineScope(SupervisorJob() + coroutineDispatcher)
     private val activeTransfers = ConcurrentHashMap<String, Job>()
     private val recoveryJobs = ConcurrentHashMap<String, Job>()
+    private val finalizingTransfers = ConcurrentHashMap.newKeySet<String>()
+    private val groupDescriptorClaims = ConcurrentHashMap.newKeySet<String>()
+    private val attachmentLocks = Array(16) { Mutex() }
+
+    private fun attachmentLock(messageId: String): Mutex =
+        attachmentLocks[(messageId.hashCode() and Int.MAX_VALUE) % attachmentLocks.size]
+
+    suspend fun discardPickedAttachment(messageId: String) = withContext(Dispatchers.IO) {
+        attachmentLock(messageId).withLock { mediaStorage.discardDraft(messageId) }
+    }
+
+    private suspend fun readPickedAttachment(
+        uri: android.net.Uri,
+        messageId: String,
+        conversationId: String,
+        send: suspend (File) -> String
+    ): String = withContext(Dispatchers.IO) {
+        attachmentLock(messageId).withLock {
+            mediaDao.getByMessageId(messageId)?.let {
+                require(it.conversationId == conversationId)
+                mediaStorage.discardDraft(messageId)
+                return@withLock it.messageId
+            }
+            val staged = mediaStorage.stageAttachment(messageId) {
+                requireNotNull(context?.contentResolver?.openInputStream(uri)) { "Cannot read selected attachment" }
+            }
+            val result = send(staged)
+            mediaStorage.discardDraft(messageId)
+            result
+        }
+    }
+
+    suspend fun sendPickedAttachment(
+        conversationId: String, relationshipId: String, localIdentityId: String, recipientId: String,
+        type: MediaType, uri: android.net.Uri, fileName: String, mimeType: String,
+        logicalMessageId: String, replyToMessageId: String?
+    ): String {
+        return readPickedAttachment(uri, logicalMessageId, conversationId) { file ->
+            sendMediaFile(conversationId, relationshipId, localIdentityId, recipientId, type, file, mimeType,
+                replyToMessageId = replyToMessageId, fileName = fileName, logicalMessageId = logicalMessageId)
+        }
+    }
+
+    suspend fun sendPickedGroupAttachment(
+        groupId: String, groupEpoch: Long, localIdentityId: String, recipients: List<GroupMediaRecipient>,
+        type: MediaType, uri: android.net.Uri, fileName: String, mimeType: String,
+        logicalMessageId: String, replyToMessageId: String?
+    ): String {
+        return readPickedAttachment(uri, logicalMessageId, groupId) { file ->
+            validateGroupRecipients(recipients)
+            val expiresAt = securityPolicyService?.expiryForSend(groupId, recipients.map { it.relationshipId }, System.currentTimeMillis())
+            val preview = attachmentThumbnail(type, file)
+            prepareOutgoingFile(file, logicalMessageId, groupId) { mediaId, local, encrypted, hash, key ->
+                sendGroupMediaInternal(mediaId, groupId, groupEpoch, localIdentityId, recipients, type,
+                    fileName, mimeType, local.length(), encrypted.length(), hash, key,
+                    local.absolutePath, encrypted, null, preview, null, replyToMessageId, logicalMessageId, expiresAt)
+            }
+        }
+    }
+
+    private fun attachmentThumbnail(type: MediaType, file: File): ByteArray? =
+        if (type == MediaType.IMAGE) com.torxone.app.ui.components.LocalImagePreview.attachmentThumbnail(file) else null
+
+    private suspend fun prepareOutgoingFile(
+        file: File, messageId: String, conversationId: String,
+        send: suspend (String, File, File, String, ByteArray) -> String
+    ): String {
+        mediaDao.getByMessageId(messageId)?.let {
+            require(it.conversationId == conversationId)
+            return it.messageId
+        }
+        require(file.isFile && file.length() in 1..MediaProtocolCodec.MAX_MEDIA_BYTES) { "Media file exceeds supported size" }
+        val mediaId = UUID.randomUUID().toString()
+        val local = mediaStorage.incomingFile(mediaId)
+        val encrypted = mediaStorage.getTempEncryptedFile(mediaId)
+        return withTrackedMediaFiles(mediaId, listOf(local, encrypted)) {
+            try {
+                file.copyTo(local)
+                val key = MediaCrypto.generateMediaKey()
+                val hash = encrypted.outputStream().use { output ->
+                    local.inputStream().use { input -> MediaCrypto.encryptStream(key, input, output) }
+                }
+                send(mediaId, local, encrypted, hash, key)
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (error: Exception) {
+                withContext(NonCancellable) {
+                    if (mediaDao.getByMessageId(messageId)?.mediaId != mediaId) {
+                        mediaStorage.cleanupTempTransfer(mediaId)
+                        local.delete()
+                    }
+                }
+                throw error
+            }
+        }
+    }
+
+
 
     init { require(recoveryIdleMs > 0 && recoveryRounds > 0 && chunkAttemptLimit > 0 && chunkRetryBaseMs > 0) }
 
@@ -202,7 +303,7 @@ class MediaService(
         replyToMessageId: String? = null,
         logicalMessageId: String? = null,
         purpose: String? = null
-    ): String {
+    ): String = withContext(Dispatchers.IO) {
         require(rawBytes.size.toLong() in 1..MediaProtocolCodec.MAX_MEDIA_BYTES) { "Media file exceeds supported size" }
         if (purpose != null) {
             require(purpose == com.torxone.app.themes.SharedThemePolicy.WALLPAPER_PURPOSE && localMessageStateDao != null)
@@ -214,9 +315,9 @@ class MediaService(
         mediaDiagnostic("QUEUED", relationshipId, conversationId, mediaId)
 
         // 1. Save local plaintext copy for instant local viewing
-        val localFile = mediaStorage.incomingFile(mediaId, fileName)
+        val localFile = mediaStorage.incomingFile(mediaId)
         val tempEncryptedFile = mediaStorage.getTempEncryptedFile(mediaId)
-        return withTrackedMediaFiles(mediaId, listOf(localFile, tempEncryptedFile)) {
+        withTrackedMediaFiles(mediaId, listOf(localFile, tempEncryptedFile)) {
             localFile.writeBytes(rawBytes)
 
             // 2. Stream-encrypt directly to temp file
@@ -269,52 +370,16 @@ class MediaService(
         durationMs: Long? = null,
         thumbnailBytes: ByteArray? = null,
         waveformData: ByteArray? = null,
-        replyToMessageId: String? = null
-    ): String {
-        require(file.exists() && file.isFile) { "File does not exist: ${file.absolutePath}" }
-        require(file.length() in 1..MediaProtocolCodec.MAX_MEDIA_BYTES) { "Media file exceeds supported size" }
-        require(file.name.length <= 255 && '/' !in file.name && '\\' !in file.name)
+        replyToMessageId: String? = null,
+        fileName: String = file.name,
+        logicalMessageId: String = UUID.randomUUID().toString()
+    ): String = withContext(Dispatchers.IO) {
         val expiresAt = securityPolicyService?.expiryForSend(conversationId, listOf(relationshipId), System.currentTimeMillis())
-        val mediaId = UUID.randomUUID().toString()
-        mediaDiagnostic("QUEUED", relationshipId, conversationId, mediaId)
-
-        val tempEncryptedFile = mediaStorage.getTempEncryptedFile(mediaId)
-
-        val localFile = if (expiresAt != null) File(mediaStorage.outgoingDir, "${mediaId}_${file.name}") else file
-        val trackedFiles = if (expiresAt != null) listOf(localFile, tempEncryptedFile) else listOf(tempEncryptedFile)
-        return withTrackedMediaFiles(mediaId, trackedFiles) {
-            if (expiresAt != null) file.copyTo(localFile, overwrite = false)
-
-            // Stream-encrypt from file directly into temp encrypted file
-            val mediaKey = MediaCrypto.generateMediaKey()
-            val encryptedSha256 = tempEncryptedFile.outputStream().use { outStream ->
-                file.inputStream().use { inStream ->
-                    MediaCrypto.encryptStream(mediaKey, inStream, outStream)
-                }
-            }
-            val encryptedFileSize = tempEncryptedFile.length()
-
-            sendMediaInternal(
-                mediaId = mediaId,
-                conversationId = conversationId,
-                relationshipId = relationshipId,
-                localIdentityId = localIdentityId,
-                recipientId = recipientId,
-                type = type,
-                fileName = file.name,
-                mimeType = mimeType,
-                fileSize = file.length(),
-                encryptedFileSize = encryptedFileSize,
-                encryptedSha256 = encryptedSha256,
-                mediaKey = mediaKey,
-                localFilePath = localFile.absolutePath,
-                tempEncryptedFile = tempEncryptedFile,
-                durationMs = durationMs,
-                thumbnailBytes = thumbnailBytes,
-                waveformData = waveformData,
-                replyToMessageId = replyToMessageId,
-                expiresAt = expiresAt
-            )
+        prepareOutgoingFile(file, logicalMessageId, conversationId) { mediaId, local, encrypted, hash, key ->
+            val preview = thumbnailBytes ?: attachmentThumbnail(type, local)
+            sendMediaInternal(mediaId, conversationId, relationshipId, localIdentityId, recipientId, type,
+                fileName, mimeType, local.length(), encrypted.length(), hash, key, local.absolutePath,
+                encrypted, durationMs, preview, waveformData, replyToMessageId, logicalMessageId, expiresAt)
         }
     }
 
@@ -337,20 +402,16 @@ class MediaService(
         waveformData: ByteArray? = null,
         replyToMessageId: String? = null,
         logicalMessageId: String? = null
-    ): String {
+    ): String = withContext(Dispatchers.IO) {
         require(rawBytes.size.toLong() in 1..MediaProtocolCodec.MAX_MEDIA_BYTES) { "Media file exceeds supported size" }
         require(fileName.isNotBlank() && fileName.length <= 255 && '/' !in fileName && '\\' !in fileName)
-        require(recipients.distinctBy { it.identityId }.size == recipients.size) { "Duplicate group media recipient" }
+        validateGroupRecipients(recipients)
         val expiresAt = securityPolicyService?.expiryForSend(groupId, recipients.map { it.relationshipId }, System.currentTimeMillis())
-        recipients.forEach {
-            require(it.identityId.isNotBlank() && it.relationshipId.isNotBlank()) { "Invalid group media recipient" }
-            require(it.identityId != ContactEntity.REMOTE_IDENTITY_UNKNOWN) { "Recipient identity is not authenticated" }
-        }
 
         val mediaId = UUID.randomUUID().toString()
-        val localFile = mediaStorage.incomingFile(mediaId, fileName)
+        val localFile = mediaStorage.incomingFile(mediaId)
         val encryptedFile = mediaStorage.getTempEncryptedFile(mediaId)
-        return withTrackedMediaFiles(mediaId, listOf(localFile, encryptedFile)) {
+        withTrackedMediaFiles(mediaId, listOf(localFile, encryptedFile)) {
             localFile.writeBytes(rawBytes)
             val mediaKey = MediaCrypto.generateMediaKey()
             val encryptedSha256 = encryptedFile.outputStream().use { output ->
@@ -362,6 +423,14 @@ class MediaService(
                 localFile.absolutePath, encryptedFile, durationMs, thumbnailBytes, waveformData,
                 replyToMessageId, logicalMessageId, expiresAt
             )
+        }
+    }
+
+    private fun validateGroupRecipients(recipients: List<GroupMediaRecipient>) {
+        require(recipients.distinctBy { it.identityId }.size == recipients.size) { "Duplicate group media recipient" }
+        recipients.forEach {
+            require(it.identityId.isNotBlank() && it.relationshipId.isNotBlank()) { "Invalid group media recipient" }
+            require(it.identityId != ContactEntity.REMOTE_IDENTITY_UNKNOWN) { "Recipient identity is not authenticated" }
         }
     }
 
@@ -387,6 +456,7 @@ class MediaService(
         logicalMessageId: String? = null,
         expiresAt: Long? = null
     ): String {
+        MediaProtocolCodec.validateOutgoingMetadata(fileName, mimeType)
         val deliveryDao = requireNotNull(groupMessageDeliveryDao) {
             "Group media requires GroupMessageDeliveryDao"
         }
@@ -395,22 +465,6 @@ class MediaService(
         val chunkSize = DEFAULT_CHUNK_SIZE
         val totalChunks = if (encryptedFileSize == 0L) 1 else ((encryptedFileSize + chunkSize - 1) / chunkSize).toInt()
         val protoMessageType = mediaMessageType(type)
-        val descriptorBytes = MediaProtocolCodec.encodeDescriptor(
-            MediaDescriptor(
-                mediaId = mediaId,
-                type = type,
-                mimeType = mimeType,
-                fileName = fileName,
-                fileSize = fileSize,
-                encryptedSha256 = encryptedSha256,
-                mediaKeyBase64 = Base64.getEncoder().encodeToString(mediaKey),
-                totalChunks = totalChunks,
-                chunkSize = chunkSize,
-                durationMs = durationMs,
-                thumbnailBase64 = thumbnailBytes?.let { Base64.getEncoder().encodeToString(it) },
-                waveformBase64 = waveformData?.let { Base64.getEncoder().encodeToString(it) }
-            )
-        )
         val message = MessageEntity(
             logicalMessageId = messageId,
             conversationId = groupId,
@@ -477,70 +531,73 @@ class MediaService(
             conversationDao.updateManuallyUnread(groupId, false)
         }
 
-        recipients.forEachIndexed { index, recipient ->
-            val delivery = deliveries[index]
-            val transfer = transfers[index]
+        deliveries.zip(transfers).forEach { (delivery, transfer) ->
             try {
-                val connection = connectionManager.getConnectionByRelationship(recipient.relationshipId)
-                    ?: throw IllegalStateException("No active connection for relationship ${recipient.relationshipId}")
-                val outboxDeliveryId = UUID.randomUUID().toString()
-                sendCoordinator.sendSequenced(
-                    relationshipId = recipient.relationshipId,
-                    connection = connection,
-                    buildEnvelope = { sequence ->
-                        SecureEnvelope(
-                            logicalMessageId = messageId,
-                            conversationId = groupId,
-                            senderIdentity = localIdentityId,
-                            recipientBinding = recipient.identityId,
-                            messageType = protoMessageType,
-                            timestamp = now,
-                            payload = descriptorBytes,
-                            replyToMessageId = replyToMessageId,
-                            expiresAt = expiresAt,
-                            groupMetadata = GroupEnvelopeMetadata(groupId, groupEpoch.toInt(), groupEpoch.toInt()),
-                            directionSequence = sequence
-                        )
-                    },
-                    persistDomain = { sequence, _, ciphertext ->
-                        requireNotNull(outboxDao) { "Group media requires OutboxDao" }.insert(
-                            OutboxEntity(
-                                deliveryId = outboxDeliveryId,
-                                logicalMessageId = messageId,
-                                conversationId = groupId,
-                                connectionId = connection.connectionId,
-                                queueAddress = connection.sendQueueId,
-                                ciphertext = ciphertext,
-                                queueAuthenticator = connection.sendAuth,
-                                status = DeliveryStatus.QUEUED.name,
-                                nextAttemptAt = now,
-                                createdAt = now,
-                                updatedAt = now,
-                                expectsAck = true,
-                                applicationSequence = sequence,
-                                relationshipId = recipient.relationshipId
-                            )
-                        )
-                        deliveryDao.upsert(delivery.copy(outboxDeliveryId = outboxDeliveryId, status = GroupDeliveryStatus.QUEUED.name, updatedAt = now))
-                        mediaTransferDao.updateStatus(transfer.transferId, TransferStatus.ACTIVE.name)
-                    }
-                )
-                if (dedicatedMediaTransport == null) {
-                    startChunkUpload(
-                        mediaId, groupId, localIdentityId, recipient.identityId, recipient.relationshipId,
-                        tempEncryptedFile, totalChunks, chunkSize, encryptedFileSize,
-                        transferId = transfer.transferId,
-                        groupMetadata = GroupEnvelopeMetadata(groupId, groupEpoch.toInt(), groupEpoch.toInt())
-                    )
-                }
+                enqueueGroupMediaDescriptor(message, media, delivery, transfer, groupEpoch)
             } catch (error: Exception) {
                 if (error is CancellationException) throw error
-                mediaDiagnostic("RECOVERY_RETRY", recipient.relationshipId, groupId, mediaId)
-                deliveryDao.upsert(delivery.copy(status = GroupDeliveryStatus.FAILED.name, updatedAt = System.currentTimeMillis()))
-                mediaTransferDao.updateStatus(transfer.transferId, TransferStatus.FAILED.name)
+                // The persisted PENDING / IDLE rows retain the original attachment for path recovery.
+                mediaDiagnostic("RECOVERY_RETRY", transfer.relationshipId, groupId, mediaId)
             }
         }
         return messageId
+    }
+
+    private suspend fun enqueueGroupMediaDescriptor(
+        message: MessageEntity, media: MediaEntity, delivery: GroupMessageDeliveryEntity,
+        transfer: MediaTransferEntity, groupEpoch: Long
+    ) {
+        if (!groupDescriptorClaims.add(transfer.transferId)) return
+        try {
+            val deliveryDao = requireNotNull(groupMessageDeliveryDao)
+            val current = deliveryDao.getDeliveriesForMessage(message.logicalMessageId)
+                .firstOrNull { it.deliveryId == delivery.deliveryId } ?: return
+            if (current.status != GroupDeliveryStatus.PENDING.name || current.outboxDeliveryId != null) return
+            val relationshipId = current.relationshipId
+            val connection = connectionManager.getConnectionByRelationship(relationshipId) ?: return
+            val now = System.currentTimeMillis()
+            val groupMeta = GroupEnvelopeMetadata(media.conversationId, groupEpoch.toInt(), groupEpoch.toInt())
+            val type = MediaType.valueOf(media.mediaType)
+            val descriptor = MediaProtocolCodec.encodeDescriptor(MediaDescriptor(
+                mediaId = media.mediaId, type = type, mimeType = media.mimeType, fileName = media.fileName,
+                fileSize = media.fileSize, encryptedSha256 = media.encryptedSha256,
+                mediaKeyBase64 = Base64.getEncoder().encodeToString(media.mediaKey),
+                totalChunks = transfer.totalChunks, chunkSize = transfer.chunkSize,
+                durationMs = media.durationMs,
+                thumbnailBase64 = media.thumbnailData?.let { Base64.getEncoder().encodeToString(it) },
+                waveformBase64 = media.waveformData?.let { Base64.getEncoder().encodeToString(it) }
+            ))
+            val outboxDeliveryId = UUID.randomUUID().toString()
+            sendCoordinator.sendSequenced(relationshipId, connection, buildEnvelope = { sequence ->
+                SecureEnvelope(
+                    logicalMessageId = message.logicalMessageId, conversationId = media.conversationId,
+                    senderIdentity = message.senderId, recipientBinding = current.recipientIdentityId,
+                    messageType = mediaMessageType(type), timestamp = message.createdAt, payload = descriptor,
+                    replyToMessageId = message.replyToMessageId, expiresAt = message.expiresAt,
+                    groupMetadata = groupMeta, directionSequence = sequence
+                )
+            }) { sequence, _, ciphertext ->
+                requireNotNull(outboxDao).insert(OutboxEntity(
+                    deliveryId = outboxDeliveryId, logicalMessageId = message.logicalMessageId,
+                    conversationId = media.conversationId, connectionId = connection.connectionId,
+                    queueAddress = connection.sendQueueId, ciphertext = ciphertext,
+                    queueAuthenticator = connection.sendAuth, status = DeliveryStatus.QUEUED.name,
+                    nextAttemptAt = now, createdAt = now, updatedAt = now, expectsAck = true,
+                    applicationSequence = sequence, relationshipId = relationshipId
+                ))
+                deliveryDao.upsert(current.copy(outboxDeliveryId = outboxDeliveryId,
+                    status = GroupDeliveryStatus.QUEUED.name, updatedAt = now))
+                mediaTransferDao.updateStatus(transfer.transferId, TransferStatus.ACTIVE.name)
+            }
+            if (dedicatedMediaTransport == null) {
+                startChunkUpload(media.mediaId, media.conversationId, message.senderId,
+                    current.recipientIdentityId, relationshipId, File(transfer.tempEncryptedPath),
+                    transfer.totalChunks, transfer.chunkSize, transfer.totalBytes,
+                    transferId = transfer.transferId, groupMetadata = groupMeta)
+            }
+        } finally {
+            groupDescriptorClaims.remove(transfer.transferId)
+        }
     }
 
     private fun mediaMessageType(type: MediaType): MessageType = when (type) {
@@ -1092,7 +1149,7 @@ class MediaService(
                 createdAt = now
             )
             mediaDao.insert(mediaEntity)
-            securityPolicyService?.trackExpectedFile(mediaId, mediaStorage.incomingFile(mediaId, descriptor.fileName))
+            securityPolicyService?.trackExpectedFile(mediaId, mediaStorage.incomingFile(mediaId))
 
             val transferEntity = MediaTransferEntity(
                 transferId = mediaId,
@@ -1157,23 +1214,19 @@ class MediaService(
         val senderIdentity = localIdentityIdProvider?.invoke() ?: return
         val metadata = mediaTransferDao.getByMediaIdAndRelationship(mediaId, connection.relationshipId)
             ?.let { transferGroupMetadata(it) }
-        sendCoordinator.sendSequenced(
-            relationshipId = connection.relationshipId,
-            connection = connection,
-            buildEnvelope = { sequence ->
-                SecureEnvelope(
-                    logicalMessageId = UUID.randomUUID().toString(),
-                    conversationId = conversationId,
-                    senderIdentity = senderIdentity,
-                    recipientBinding = recipientIdentity,
-                    messageType = MessageType.FILE_ACCEPT,
-                    timestamp = System.currentTimeMillis(),
-                    payload = payload,
-                    groupMetadata = metadata,
-                    directionSequence = sequence
-                )
-            }
-        ) { sequence, envelope, ciphertext ->
+        // Sequence zero is the existing unsequenced FILE_ACCEPT wire form. Receivers
+        // still consume a positive sequence from older senders as ordered content.
+        val envelope = SecureEnvelope(
+            logicalMessageId = UUID.randomUUID().toString(),
+            conversationId = conversationId,
+            senderIdentity = senderIdentity,
+            recipientBinding = recipientIdentity,
+            messageType = MessageType.FILE_ACCEPT,
+            timestamp = System.currentTimeMillis(),
+            payload = payload,
+            groupMetadata = metadata
+        )
+        sendCoordinator.sendDurableUnsequenced(connection.relationshipId, connection, envelope) { _, ciphertext ->
             val now = System.currentTimeMillis()
             requireNotNull(outboxDao) { "MediaService requires OutboxDao for FILE_ACCEPT" }.insert(
                 OutboxEntity(
@@ -1185,16 +1238,16 @@ class MediaService(
                     ciphertext = ciphertext,
                     queueAuthenticator = connection.sendAuth,
                     status = DeliveryStatus.QUEUED.name,
-                    priority = DeliveryPriority.HIGH,
+                    priority = DeliveryPriority.CONTROL,
                     nextAttemptAt = now,
                     createdAt = now,
                     updatedAt = now,
                     expectsAck = true,
-                    applicationSequence = sequence,
                     relationshipId = connection.relationshipId
                 )
             )
         }
+        DeliveryDiagnostics.event("media_accept_queued", connection.relationshipId, conversationId, mediaId)
     }
 
     suspend fun handleIncomingAccept(
@@ -1205,7 +1258,8 @@ class MediaService(
         if (isExpiredFrame(accept.mediaId, connection, envelope)) return true
         val transfer = mediaTransferDao.getByMediaIdAndRelationship(accept.mediaId, connection.relationshipId) ?: return false
         if (dedicatedMediaTransport == null || transfer.relationshipId != connection.relationshipId ||
-            transfer.direction != TransferDirection.UPLOAD.name || transfer.conversationId != envelope.conversationId ||
+            transfer.direction != TransferDirection.UPLOAD.name ||
+            transfer.conversationId != expectedConversationId(envelope, connection.relationshipId, transfer.conversationId) ||
             transfer.status == TransferStatus.CANCELLED.name || transfer.status == TransferStatus.COMPLETED.name
         ) return false
         val file = File(transfer.tempEncryptedPath)
@@ -1271,43 +1325,27 @@ class MediaService(
         val expectedBytes = minOf(transfer.chunkSize.toLong(),
             transfer.totalBytes - chunk.chunkIndex.toLong() * transfer.chunkSize).toInt()
         if (expectedBytes <= 0 || chunk.chunkData.size != expectedBytes) return false
-        if (transfer.chunkBitmask.split(",").any { it.toIntOrNull() == chunk.chunkIndex }) return true
-        // Write chunk directly to temp file at index offset
-        mediaStorage.writeChunk(
-            mediaId = mediaId,
-            chunkIndex = chunk.chunkIndex,
-            chunkSize = transfer.chunkSize,
-            chunkData = chunk.chunkData
-        )
+        var ready: MediaTransferEntity? = null
+        transactionRunner {
+            val current = mediaTransferDao.getByTransferId(transfer.transferId) ?: return@transactionRunner
+            if (current.status !in setOf(TransferStatus.ACTIVE.name, TransferStatus.QUEUED.name) ||
+                current.chunkBitmask.split(",").any { it.toIntOrNull() == chunk.chunkIndex }) return@transactionRunner
+            if (isExpiredFrame(mediaId, connection, envelope)) return@transactionRunner
 
-        if (isExpiredFrame(mediaId, connection, envelope)) {
-            securityPolicyService?.discardFile(mediaStorage.getTempEncryptedFile(mediaId).absolutePath)
-            return true
+            mediaStorage.writeChunk(mediaId, chunk.chunkIndex, current.chunkSize, chunk.chunkData)
+            val written = mediaTransferDao.recordChunkIfMissing(
+                transferId = current.transferId,
+                chunkIndex = chunk.chunkIndex,
+                chunkBytes = chunk.chunkData.size.toLong()
+            )
+            if (written == 0) return@transactionRunner
+            val updated = mediaTransferDao.getByTransferId(current.transferId) ?: return@transactionRunner
+            mediaDao.updateStatus(mediaId, MediaStatus.DOWNLOADING.name,
+                updated.completedChunks.toFloat() / updated.totalChunks)
+            if (updated.completedChunks == updated.totalChunks) ready = updated
         }
-
-        // Record each chunk exactly once even if transport retries deliver duplicates.
-        val chunkWrite = mediaTransferDao.recordChunkIfMissing(
-            transferId = transfer.transferId,
-            chunkIndex = chunk.chunkIndex,
-            chunkBytes = chunk.chunkData.size.toLong()
-        )
-        if (chunkWrite == 0) {
-            if (mediaTransferDao.getByTransferId(transfer.transferId)?.status == TransferStatus.CANCELLED.name)
-                mediaStorage.cleanupTempTransfer(mediaId)
-            return true
-        }
-        val receivedIndices = transfer.chunkBitmask.split(",").mapNotNull { it.toIntOrNull() }.toMutableSet()
-        receivedIndices.add(chunk.chunkIndex)
-        val completedCount = receivedIndices.size
-        val progress = completedCount.toFloat() / transfer.totalChunks
-
-        mediaDao.updateStatus(mediaId, MediaStatus.DOWNLOADING.name, progress)
         if (dedicatedMediaTransport != null) startDownloadRecovery(transfer.transferId)
-
-        // Check if all chunks have arrived!
-        if (completedCount >= transfer.totalChunks) {
-            finalizeIncomingMedia(mediaId, media, transfer, envelope.senderIdentity)
-        }
+        ready?.let { finalizeIncomingMedia(mediaId, media, it, envelope.senderIdentity) }
 
         return true
     }
@@ -1370,6 +1408,19 @@ class MediaService(
         transfer: MediaTransferEntity,
         senderIdentity: String = ""
     ) {
+        if (!finalizingTransfers.add(transfer.transferId)) return
+        try {
+            val latest = mediaDao.getById(mediaId) ?: return
+            if (latest.status == MediaStatus.COMPLETE.name) return
+            verifyAndFinishMedia(mediaId, media, transfer, senderIdentity)
+        } finally {
+            finalizingTransfers.remove(transfer.transferId)
+        }
+    }
+
+    private suspend fun verifyAndFinishMedia(
+        mediaId: String, media: MediaEntity, transfer: MediaTransferEntity, senderIdentity: String
+    ) {
         if (securityPolicyService?.expiredMedia(mediaId, transfer.relationshipId, transfer.conversationId) == true) return
         val expectedTempFile = mediaStorage.getTempEncryptedFile(mediaId).canonicalFile
         val tempFile = File(transfer.tempEncryptedPath).canonicalFile
@@ -1392,16 +1443,21 @@ class MediaService(
         }
 
         // 2. Stream-decrypt ciphertext directly to incoming destination file
-        val destination = mediaStorage.incomingFile(mediaId, media.fileName)
-        withTrackedMediaFiles(mediaId, listOf(destination, tempFile)) {
+        val destination = mediaStorage.incomingFile(mediaId)
+        val partial = File(destination.parentFile, "${destination.name}.part")
+        withTrackedMediaFiles(mediaId, listOf(destination, partial, tempFile)) {
             try {
                 require(media.fileSize in 1..MediaProtocolCodec.MAX_MEDIA_BYTES)
                 require(media.mediaKey.size == 32)
                 require(transfer.totalChunks in 1..MediaProtocolCodec.MAX_CHUNK_COUNT)
                 tempFile.inputStream().use { input ->
-                    destination.outputStream().use { output ->
+                    partial.outputStream().use { output ->
                         MediaCrypto.decryptStream(media.mediaKey, input, output)
+                        output.fd.sync()
                     }
+                }
+                check(partial.length() == media.fileSize && partial.renameTo(destination)) {
+                    "Failed to promote verified media"
                 }
             } catch (e: CancellationException) {
                 throw e
@@ -1412,6 +1468,8 @@ class MediaService(
                 mediaTransferDao.updateStatus(transfer.transferId, TransferStatus.FAILED.name)
                 mediaStorage.cleanupTempTransfer(mediaId)
                 return@withTrackedMediaFiles
+            } finally {
+                partial.delete()
             }
 
             if (securityPolicyService?.expiredMedia(mediaId, transfer.relationshipId, transfer.conversationId) == true ||
@@ -1685,6 +1743,19 @@ class MediaService(
                     sendCompleteConfirmation(transfer.relationshipId, media, recipient, transfer.transferId)
                 else finalizeIncomingMedia(transfer.mediaId, media, transfer, recipient)
             }
+        } else if (transfer.status == TransferStatus.IDLE.name && transfer.transferId != transfer.mediaId) {
+            val group = groupDao?.getById(transfer.conversationId) ?: return
+            val media = mediaDao.getById(transfer.mediaId) ?: return
+            val message = messageDao.getById(media.messageId) ?: return
+            if (message.deletedAt != null) return
+            val delivery = groupMessageDeliveryDao?.getDeliveriesForMessage(media.messageId)
+                ?.firstOrNull { it.relationshipId == transfer.relationshipId } ?: return
+            val members = groupMemberDao ?: return
+            val sender = members.getMember(group.groupId, message.senderId) ?: return
+            val recipient = members.getMember(group.groupId, delivery.recipientIdentityId) ?: return
+            if (sender.state != GroupMemberState.ACTIVE.name || recipient.state != GroupMemberState.ACTIVE.name ||
+                recipient.relationshipId != transfer.relationshipId || group.epoch !in 1..Int.MAX_VALUE.toLong()) return
+            enqueueGroupMediaDescriptor(message, media, delivery, transfer, group.epoch)
         } else if (activeTransfers[transfer.transferId]?.isActive != true) {
             if (!File(transfer.tempEncryptedPath).isFile) failUploadUnlessTerminal(transfer.transferId, transfer.mediaId)
             else if (transfer.completedChunks < transfer.totalChunks)

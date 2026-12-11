@@ -34,6 +34,13 @@ class CallCoordinator(
         callManager.callEventListener = this
         scope.launch {
             callManager.activeCall.collect { session ->
+                if (session?.state == CallState.OUTGOING_RINGING) {
+                    val ringSpeaker = if (session.hasExplicitAudioRouteSelection) session.isSpeakerOn
+                    else session.type == CallType.VIDEO
+                    audioRouteManager.startRingback(isSpeaker = ringSpeaker)
+                } else {
+                    audioRouteManager.stopRingback()
+                }
                 if (session == null || session.direction != CallDirection.OUTGOING) return@collect
                 val status = when (session.state) {
                     CallState.OUTGOING_PREPARING -> "Preparing call…"
@@ -168,6 +175,9 @@ class CallCoordinator(
             callNotificationManager.showActiveCallNotification(session.callId, peerName, session.type)
         }
     }
+
+    override fun onLocalHangup(session: CallSession): Boolean =
+        webRtcClient.sendCallEndSignal(session.callId)
 
     override fun onCallEnded(session: CallSession) {
         Log.d(TAG, "onCallEnded")

@@ -20,16 +20,17 @@ import kotlinx.coroutines.withContext
 
 /** Picker handles stay local and never enter the outbox until the explicit Send callback. */
 data class PendingAttachment(val name: String, val mimeType: String, val type: MediaType,
-    val uri: Uri? = null, val isCameraCapture: Boolean = false)
+    val uri: Uri? = null, val isCameraCapture: Boolean = false,
+    val messageId: String = java.util.UUID.randomUUID().toString())
 
 /** Keep a full-resolution capture URI across recreation without saving a bitmap. */
 val PendingAttachmentSaver = listSaver<PendingAttachment?, String>(
     save = { attachment -> attachment?.let {
-        listOf(it.name, it.mimeType, it.type.name, it.uri?.toString().orEmpty(), it.isCameraCapture.toString())
+        listOf(it.name, it.mimeType, it.type.name, it.uri?.toString().orEmpty(), it.isCameraCapture.toString(), it.messageId)
     } ?: emptyList() },
-    restore = { fields -> if (fields.size != 5) null else runCatching {
+    restore = { fields -> if (fields.size !in 5..6) null else runCatching {
         PendingAttachment(fields[0], fields[1], MediaType.valueOf(fields[2]),
-            fields[3].takeIf { it.isNotEmpty() }?.let(Uri::parse), fields[4] == "true")
+            fields[3].takeIf { it.isNotEmpty() }?.let(Uri::parse), fields[4] == "true", fields.getOrNull(5) ?: java.util.UUID.randomUUID().toString())
     }.getOrNull() }
 )
 

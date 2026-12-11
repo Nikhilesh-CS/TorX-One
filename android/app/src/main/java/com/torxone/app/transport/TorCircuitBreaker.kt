@@ -4,8 +4,8 @@ package com.torxone.app.transport
 class TorCircuitBreaker(
     private val clock: () -> Long = { System.nanoTime() / 1_000_000 },
     private val failureThreshold: Int = 3,
-    private val openMs: Long = 30_000,
-    private val maxOpenMs: Long = 300_000,
+    private val openMs: Long = 10_000,
+    private val maxOpenMs: Long = 120_000,
     private val maxEntries: Int = 4096
 ) {
     class Permit internal constructor(val key: String, internal val generation: Long)

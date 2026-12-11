@@ -42,7 +42,8 @@ class NearbyTransport(
     customEndpointName: String? = null,
     adapter: NearbyConnectionsAdapter? = null,
     val directRouteTable: DirectRouteTable = DirectRouteTable(),
-    private val appSettingsRepository: AppSettingsRepository? = null
+    private val appSettingsRepository: AppSettingsRepository? = null,
+    private val clock: () -> Long = System::currentTimeMillis
 ) : Transport, AddressableTransport {
 
     companion object {
@@ -201,7 +202,7 @@ class NearbyTransport(
     }
 
     private val endpointHandshakeStates = ConcurrentHashMap<String, EndpointHandshakeState>()
-    private val endpointExpectedAuthOk = ConcurrentHashMap<String, String>()
+    private val endpointExpectedAuthOk = ConcurrentHashMap<String, MutableSet<String>>()
     private val pendingInviteIds = ConcurrentHashMap.newKeySet<String>()
     private val scannedInviteIds = ConcurrentHashMap.newKeySet<String>()
 
@@ -423,8 +424,8 @@ class NearbyTransport(
                 sendQueueId = conn.sendQueueId,
                 recvQueueId = conn.recvQueueId
             )
+            endpointExpectedAuthOk.computeIfAbsent(endpointId) { ConcurrentHashMap.newKeySet() }.add(conn.relationshipId)
             endpointHandshakeStates[endpointId] = EndpointHandshakeState.AUTH_OK_EXPECTED
-            endpointExpectedAuthOk[endpointId] = conn.relationshipId
             sendControlMessage(endpointId, authProofMsg)
         }
     }
@@ -475,8 +476,9 @@ class NearbyTransport(
 
     private fun handleAuthOkReceived(endpointId: String, authOk: NearbyWireFrame.Control.AuthOk) {
         val expectedState = endpointHandshakeStates[endpointId]
-        val expectedRel = endpointExpectedAuthOk[endpointId]
-        if (expectedState != EndpointHandshakeState.AUTH_OK_EXPECTED || expectedRel != authOk.relationshipId) {
+        val expectedRel = endpointExpectedAuthOk[endpointId]?.remove(authOk.relationshipId) == true
+        val validState = expectedState == EndpointHandshakeState.AUTH_OK_EXPECTED || expectedState == EndpointHandshakeState.READY
+        if (!validState || !expectedRel) {
             Log.w(TAG, "[AUTH OK REJECT] Unexpected authenticated route confirmation")
             connectionsAdapter.disconnectFromEndpoint(endpointId)
             cleanupEndpoint(endpointId)
@@ -542,20 +544,57 @@ class NearbyTransport(
     }
 
     private val started = java.util.concurrent.atomic.AtomicBoolean(false)
+    private val radioRecoveryLock = Any()
+    @Volatile private var advertisingActive = false
+    @Volatile private var discoveryActive = false
+    private var lastRadioRetryAtMs = 0L
 
     fun start() {
         if (!started.compareAndSet(false, true)) return
         Log.i(TAG, "Starting Nearby advertising and discovery")
         _healthState.value = TransportHealthState.DISCOVERING
-        connectionsAdapter.startAdvertising(localEndpointName, SERVICE_ID, connectionLifecycleCallback)
-        connectionsAdapter.startDiscovery(SERVICE_ID, endpointDiscoveryCallback)
+        synchronized(radioRecoveryLock) {
+            lastRadioRetryAtMs = clock()
+            startRadiosLocked(forceAll = true)
+        }
         startHeartbeat()
         updateAvailability()
+    }
+
+    /** Retries Nearby advertising/discovery when Bluetooth or Wi-Fi turns on after an earlier failure. */
+    fun retryIfNeeded() {
+        if (!started.get()) return
+        if (advertisingActive && discoveryActive) return
+        val now = clock()
+        synchronized(radioRecoveryLock) {
+            if (!started.get() || (advertisingActive && discoveryActive)) return
+            if (now - lastRadioRetryAtMs < 5_000L) return
+            lastRadioRetryAtMs = now
+            Log.i(TAG, "Retrying Nearby radio startup")
+            startRadiosLocked(forceAll = false)
+        }
+    }
+
+    private fun startRadiosLocked(forceAll: Boolean) {
+        if (forceAll || !advertisingActive) {
+            if (!forceAll) runCatching { connectionsAdapter.stopAdvertising() }
+            connectionsAdapter.startAdvertising(localEndpointName, SERVICE_ID, connectionLifecycleCallback) { ok ->
+                advertisingActive = ok
+            }
+        }
+        if (forceAll || !discoveryActive) {
+            if (!forceAll) runCatching { connectionsAdapter.stopDiscovery() }
+            connectionsAdapter.startDiscovery(SERVICE_ID, endpointDiscoveryCallback) { ok ->
+                discoveryActive = ok
+            }
+        }
     }
 
     fun stop() {
         if (!started.compareAndSet(true, false)) return
         Log.i(TAG, "Stopping Nearby transport")
+        advertisingActive = false
+        discoveryActive = false
         heartbeatJob?.cancel()
         connectionsAdapter.stopAdvertising()
         connectionsAdapter.stopDiscovery()
@@ -574,11 +613,26 @@ class NearbyTransport(
         updateAvailability()
     }
 
+    private fun anyPeerRadioEnabled(): Boolean = runCatching {
+        val btOn = context.getSystemService(android.bluetooth.BluetoothManager::class.java)?.adapter?.isEnabled == true
+        val cm = context.getSystemService(android.net.ConnectivityManager::class.java)
+        val wifiConnected = cm?.activeNetwork?.let { network ->
+            cm.getNetworkCapabilities(network)?.hasTransport(android.net.NetworkCapabilities.TRANSPORT_WIFI) == true
+        } == true
+        btOn || wifiConnected
+    }.getOrDefault(false)
+
     private fun startHeartbeat() {
         heartbeatJob?.cancel()
         heartbeatJob = scope.launch {
+            var lastRadioSeen = false
             while (isActive) {
                 delay(HEARTBEAT_INTERVAL_MS)
+                val radioAvailable = anyPeerRadioEnabled()
+                if ((!advertisingActive || !discoveryActive) && (radioAvailable && (!lastRadioSeen || !advertisingActive && !discoveryActive))) {
+                    retryIfNeeded()
+                }
+                lastRadioSeen = radioAvailable
                 val now = System.currentTimeMillis()
                 for (endpointId in directRouteTable.getAllEndpoints()) {
                     val lastSeen = directRouteTable.getLastSeen(endpointId)

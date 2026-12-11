@@ -17,7 +17,7 @@ def main():
         assert match, f"No query found for {method}"
         queries.append((match.group(1), {parameter: value}))
     fixtures = [("broken", 999, False, False, 1), ("pending", 100, True, False, 1),
-                ("old", 99, True, True, 1), ("rotated", 1, True, True, 2)]
+                ("old", 99, True, True, 1), ("rotated", 99, True, True, 2), ("repaired", 200, True, True, 1)]
     for order in itertools.permutations(fixtures):
         db, schema = create_schema(14)
         for identifier, timestamp, usable, active, generation in order:
@@ -35,12 +35,15 @@ def main():
                 values["relationship_id"] = relation
                 seed(db, schema, "sessions", values)
         for sql, arguments in queries:
-            assert db.execute(sql, arguments).fetchone()[0] == "rotated", "Selection depends on row order or ignores secure state"
+            assert db.execute(sql, arguments).fetchone()[0] == "repaired", "Freshly re-paired contact did not win over older lanes"
+        db.execute("DELETE FROM contacts WHERE contactId = 'repaired'")
+        for sql, arguments in queries:
+            assert db.execute(sql, arguments).fetchone()[0] == "rotated", "Selection depends on row order or ignores connection generation"
         db.execute("DELETE FROM contacts WHERE contactId IN ('old','rotated')")
         for sql, arguments in queries:
             assert db.execute(sql, arguments).fetchone()[0] == "pending", "Broken lane outranked an existing session"
         db.close()
-    print("PASS: actual contact queries prefer healthy/active/newest generation in all 24 insertion orders")
+    print("PASS: actual contact queries prefer healthy/active/newest pairing and generation in all 120 insertion orders")
 
 
 if __name__ == "__main__":

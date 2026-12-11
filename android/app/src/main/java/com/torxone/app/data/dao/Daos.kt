@@ -140,10 +140,10 @@ interface ContactDao {
     @Query("SELECT * FROM contacts WHERE relationship_id = :relationshipId")
     suspend fun getByRelationshipId(relationshipId: String): ContactEntity?
 
-    @Query("SELECT c.* FROM contacts c WHERE c.remote_identity_id = :remoteIdentityId ORDER BY CASE WHEN EXISTS (SELECT 1 FROM pair_relationships p WHERE p.relationship_id = c.relationship_id AND p.state = 'ACTIVE') AND EXISTS (SELECT 1 FROM connections n WHERE n.relationship_id = c.relationship_id AND n.state = 'ACTIVE') AND EXISTS (SELECT 1 FROM sessions s WHERE s.relationship_id = c.relationship_id) THEN 0 WHEN EXISTS (SELECT 1 FROM pair_relationships p WHERE p.relationship_id = c.relationship_id) AND EXISTS (SELECT 1 FROM connections n WHERE n.relationship_id = c.relationship_id) AND EXISTS (SELECT 1 FROM sessions s WHERE s.relationship_id = c.relationship_id) THEN 1 ELSE 2 END, (SELECT MAX(n.generation) FROM connections n WHERE n.relationship_id = c.relationship_id) DESC, c.created_at DESC, c.relationship_id ASC, c.contactId ASC LIMIT 1")
+    @Query("SELECT c.* FROM contacts c WHERE c.remote_identity_id = :remoteIdentityId ORDER BY CASE WHEN EXISTS (SELECT 1 FROM pair_relationships p WHERE p.relationship_id = c.relationship_id AND p.state = 'ACTIVE') AND EXISTS (SELECT 1 FROM connections n WHERE n.relationship_id = c.relationship_id AND n.state = 'ACTIVE') AND EXISTS (SELECT 1 FROM sessions s WHERE s.relationship_id = c.relationship_id) THEN 0 WHEN EXISTS (SELECT 1 FROM pair_relationships p WHERE p.relationship_id = c.relationship_id) AND EXISTS (SELECT 1 FROM connections n WHERE n.relationship_id = c.relationship_id) AND EXISTS (SELECT 1 FROM sessions s WHERE s.relationship_id = c.relationship_id) THEN 1 ELSE 2 END, c.created_at DESC, (SELECT MAX(n.generation) FROM connections n WHERE n.relationship_id = c.relationship_id) DESC, c.relationship_id ASC, c.contactId ASC LIMIT 1")
     suspend fun getByRemoteIdentityId(remoteIdentityId: String): ContactEntity?
 
-    @Query("SELECT c.* FROM contacts c WHERE c.conversation_id = :conversationId ORDER BY CASE WHEN EXISTS (SELECT 1 FROM pair_relationships p WHERE p.relationship_id = c.relationship_id AND p.state = 'ACTIVE') AND EXISTS (SELECT 1 FROM connections n WHERE n.relationship_id = c.relationship_id AND n.state = 'ACTIVE') AND EXISTS (SELECT 1 FROM sessions s WHERE s.relationship_id = c.relationship_id) THEN 0 WHEN EXISTS (SELECT 1 FROM pair_relationships p WHERE p.relationship_id = c.relationship_id) AND EXISTS (SELECT 1 FROM connections n WHERE n.relationship_id = c.relationship_id) AND EXISTS (SELECT 1 FROM sessions s WHERE s.relationship_id = c.relationship_id) THEN 1 ELSE 2 END, (SELECT MAX(n.generation) FROM connections n WHERE n.relationship_id = c.relationship_id) DESC, c.created_at DESC, c.relationship_id ASC, c.contactId ASC LIMIT 1")
+    @Query("SELECT c.* FROM contacts c WHERE c.conversation_id = :conversationId ORDER BY CASE WHEN EXISTS (SELECT 1 FROM pair_relationships p WHERE p.relationship_id = c.relationship_id AND p.state = 'ACTIVE') AND EXISTS (SELECT 1 FROM connections n WHERE n.relationship_id = c.relationship_id AND n.state = 'ACTIVE') AND EXISTS (SELECT 1 FROM sessions s WHERE s.relationship_id = c.relationship_id) THEN 0 WHEN EXISTS (SELECT 1 FROM pair_relationships p WHERE p.relationship_id = c.relationship_id) AND EXISTS (SELECT 1 FROM connections n WHERE n.relationship_id = c.relationship_id) AND EXISTS (SELECT 1 FROM sessions s WHERE s.relationship_id = c.relationship_id) THEN 1 ELSE 2 END, c.created_at DESC, (SELECT MAX(n.generation) FROM connections n WHERE n.relationship_id = c.relationship_id) DESC, c.relationship_id ASC, c.contactId ASC LIMIT 1")
     suspend fun getByConversationId(conversationId: String): ContactEntity?
 
     @Query("SELECT * FROM contacts ORDER BY created_at DESC, relationship_id ASC, contactId ASC")
@@ -161,6 +161,9 @@ interface OutboxDao {
     // Terminal sequenced rows remain lane blockers and exact late-ACK targets.
     @Query("SELECT * FROM outbox WHERE status IN ('QUEUED', 'RETRY_WAIT', 'TRANSMITTING', 'TRANSPORT_ACCEPTED','WAITING_FOR_PEER') OR (application_sequence IS NOT NULL AND status IN ('FAILED','EXPIRED')) ORDER BY CASE WHEN application_sequence IS NOT NULL THEN 0 ELSE 1 END, application_sequence ASC, created_at ASC, priority DESC")
     suspend fun getPending(): List<OutboxEntity>
+
+    @Query("SELECT COUNT(*) FROM outbox WHERE relationship_id = :relationshipId AND priority = 30 AND application_sequence IS NULL AND expects_ack = 0 AND status IN ('QUEUED','RETRY_WAIT','TRANSMITTING','TRANSPORT_ACCEPTED','WAITING_FOR_PEER')")
+    suspend fun countAcknowledgments(relationshipId: String): Int
 
     @Insert(onConflict = OnConflictStrategy.REPLACE)
     suspend fun insert(item: OutboxEntity)
@@ -390,7 +393,7 @@ interface MediaTransferDao {
     @Query("SELECT * FROM media_transfers WHERE media_id = :mediaId")
     fun observeByMediaId(mediaId: String): Flow<MediaTransferEntity?>
 
-    @Query("SELECT * FROM media_transfers WHERE status = 'ACTIVE' OR status = 'QUEUED' OR status = 'PAUSED'")
+    @Query("SELECT * FROM media_transfers WHERE status = 'ACTIVE' OR status = 'QUEUED' OR status = 'PAUSED' OR (direction = 'UPLOAD' AND status = 'IDLE')")
     suspend fun getPendingTransfers(): List<MediaTransferEntity>
 
     @Query("SELECT media_id FROM media_transfers WHERE status IN ('ACTIVE', 'QUEUED', 'PAUSED', 'FAILED', 'IDLE')")

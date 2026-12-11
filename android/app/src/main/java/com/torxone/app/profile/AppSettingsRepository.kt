@@ -5,6 +5,7 @@ import androidx.datastore.core.DataStore
 import androidx.datastore.preferences.core.*
 import androidx.datastore.preferences.preferencesDataStore
 import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.map
 import com.torxone.app.ui.theme.TorXThemeSource
@@ -100,9 +101,9 @@ class AppSettingsRepository(context: Context) {
     //  Onboarding
     // =========================================================================
 
-    val relayOnlyCalls: Flow<Boolean> = store.data.map { it[ConnectionKeys.RELAY_ONLY_CALLS] ?: false }
+    val relayOnlyCalls: Flow<Boolean> = store.data.map { it[ConnectionKeys.RELAY_ONLY_CALLS] ?: false }.distinctUntilChanged()
 
-    val pausedConversations: Flow<Set<String>> = store.data.map { it[ConnectionKeys.PAUSED_CONVERSATIONS].orEmpty() }
+    val pausedConversations: Flow<Set<String>> = store.data.map { it[ConnectionKeys.PAUSED_CONVERSATIONS].orEmpty() }.distinctUntilChanged()
 
     suspend fun encryptedPeerLastSeen(relationshipId: String): String? =
         store.data.first()[stringPreferencesKey("peer_seen_$relationshipId")]
@@ -128,7 +129,7 @@ class AppSettingsRepository(context: Context) {
 
     val isOnboardingComplete: Flow<Boolean> = store.data.map { prefs ->
         prefs[ProfileKeys.ONBOARDING_COMPLETE] ?: false
-    }
+    }.distinctUntilChanged()
 
     suspend fun completeOnboarding() {
         store.edit { prefs ->
@@ -146,19 +147,19 @@ class AppSettingsRepository(context: Context) {
 
     val displayName: Flow<String> = store.data.map { prefs ->
         prefs[ProfileKeys.DISPLAY_NAME] ?: ""
-    }
+    }.distinctUntilChanged()
 
     val about: Flow<String> = store.data.map { prefs ->
         prefs[ProfileKeys.ABOUT] ?: ""
-    }
+    }.distinctUntilChanged()
 
     val avatarUri: Flow<String?> = store.data.map { prefs ->
         prefs[ProfileKeys.AVATAR_URI]
-    }
+    }.distinctUntilChanged()
 
     val profileVersion: Flow<Int> = store.data.map { prefs ->
         prefs[ProfileKeys.PROFILE_VERSION] ?: 1
-    }
+    }.distinctUntilChanged()
 
     suspend fun updateProfile(
         displayName: String,
@@ -187,23 +188,23 @@ class AppSettingsRepository(context: Context) {
 
     val lastSeenVisible: Flow<Boolean> = store.data.map { prefs ->
         prefs[PrivacyKeys.LAST_SEEN_VISIBLE] ?: true
-    }
+    }.distinctUntilChanged()
 
     val onlineVisible: Flow<Boolean> = store.data.map { prefs ->
         prefs[PrivacyKeys.ONLINE_VISIBLE] ?: true
-    }
+    }.distinctUntilChanged()
 
     val readReceiptsEnabled: Flow<Boolean> = store.data.map { prefs ->
         prefs[PrivacyKeys.READ_RECEIPTS_ENABLED] ?: true
-    }
+    }.distinctUntilChanged()
 
     val profilePhotoVisibility: Flow<String> = store.data.map { prefs ->
         prefs[PrivacyKeys.PROFILE_PHOTO_VISIBILITY] ?: "EVERYONE"
-    }
+    }.distinctUntilChanged()
 
     val aboutVisibility: Flow<String> = store.data.map { prefs ->
         prefs[PrivacyKeys.ABOUT_VISIBILITY] ?: "EVERYONE"
-    }
+    }.distinctUntilChanged()
 
     suspend fun setLastSeenVisible(visible: Boolean) {
         store.edit { it[PrivacyKeys.LAST_SEEN_VISIBLE] = visible }
@@ -231,19 +232,19 @@ class AppSettingsRepository(context: Context) {
 
     val notificationsEnabled: Flow<Boolean> = store.data.map { prefs ->
         prefs[NotificationKeys.NOTIFICATIONS_ENABLED] ?: true
-    }
+    }.distinctUntilChanged()
 
     val soundEnabled: Flow<Boolean> = store.data.map { prefs ->
         prefs[NotificationKeys.SOUND_ENABLED] ?: true
-    }
+    }.distinctUntilChanged()
 
     val vibrationEnabled: Flow<Boolean> = store.data.map { prefs ->
         prefs[NotificationKeys.VIBRATION_ENABLED] ?: true
-    }
+    }.distinctUntilChanged()
 
     val notificationPreviewMode: Flow<String> = store.data.map { prefs ->
         prefs[NotificationKeys.PREVIEW_MODE] ?: "FULL"
-    }
+    }.distinctUntilChanged()
 
     suspend fun setNotificationsEnabled(enabled: Boolean) {
         store.edit { it[NotificationKeys.NOTIFICATIONS_ENABLED] = enabled }
@@ -267,22 +268,22 @@ class AppSettingsRepository(context: Context) {
 
     val themeMode: Flow<String> = store.data.map { prefs ->
         prefs[AppearanceKeys.THEME_MODE]?.takeIf { it in setOf("SYSTEM", "LIGHT", "DARK") } ?: "SYSTEM"
-    }
+    }.distinctUntilChanged()
 
     val themeSource: Flow<String> = store.data.map { prefs ->
         TorXThemeSource.resolve(prefs[AppearanceKeys.THEME_SOURCE], prefs[AppearanceKeys.DYNAMIC_COLORS]).name
-    }
+    }.distinctUntilChanged()
 
     val accentId: Flow<String> = store.data.map { prefs ->
         TorXAccent.resolve(prefs[AppearanceKeys.ACCENT_ID]).name
-    }
+    }.distinctUntilChanged()
 
     // Compatibility alias for old screen/test callers; source is now authoritative.
-    val dynamicColorsEnabled: Flow<Boolean> = themeSource.map { it == "SYSTEM" }
+    val dynamicColorsEnabled: Flow<Boolean> = themeSource.map { it == "SYSTEM" }.distinctUntilChanged()
 
     val fontSize: Flow<String> = store.data.map { prefs ->
         TorXTypographyScale.storageValue(prefs[AppearanceKeys.FONT_SIZE])
-    }
+    }.distinctUntilChanged()
 
     suspend fun setThemeMode(mode: String) {
         store.edit { it[AppearanceKeys.THEME_MODE] = mode.takeIf { value -> value in setOf("SYSTEM", "LIGHT", "DARK") } ?: "SYSTEM" }
@@ -314,18 +315,18 @@ class AppSettingsRepository(context: Context) {
 
     val appLockEnabled: Flow<Boolean> = store.data.map { prefs ->
         prefs[SecurityKeys.APP_LOCK_ENABLED] ?: false
-    }
+    }.distinctUntilChanged()
 
     suspend fun isAppLockedNow(): Boolean =
         store.data.first()[SecurityKeys.APP_LOCK_ENABLED] == true && !appLockGate()
 
     val appLockTimeout: Flow<Long> = store.data.map { prefs ->
         prefs[SecurityKeys.APP_LOCK_TIMEOUT] ?: 0L
-    }
+    }.distinctUntilChanged()
 
     val screenSecurityEnabled: Flow<Boolean> = store.data.map { prefs ->
         prefs[SecurityKeys.SCREEN_SECURITY] ?: false
-    }
+    }.distinctUntilChanged()
 
     suspend fun setAppLockEnabled(enabled: Boolean) {
         store.edit { it[SecurityKeys.APP_LOCK_ENABLED] = enabled }
@@ -345,11 +346,11 @@ class AppSettingsRepository(context: Context) {
 
     val autoConnectNearby: Flow<Boolean> = store.data.map { prefs ->
         prefs[ConnectionKeys.AUTO_CONNECT_NEARBY] ?: true
-    }
+    }.distinctUntilChanged()
 
     val lowBandwidthMode: Flow<Boolean> = store.data.map { prefs ->
         prefs[ConnectionKeys.LOW_BANDWIDTH_MODE] ?: false
-    }
+    }.distinctUntilChanged()
 
     suspend fun setAutoConnectNearby(enabled: Boolean) {
         store.edit { it[ConnectionKeys.AUTO_CONNECT_NEARBY] = enabled }
@@ -369,7 +370,7 @@ class AppSettingsRepository(context: Context) {
 
     val autoDownloadMedia: Flow<Boolean> = store.data.map { prefs ->
         prefs[DataKeys.AUTO_DOWNLOAD_MEDIA] ?: true
-    }
+    }.distinctUntilChanged()
 
     suspend fun setAutoDownloadMedia(enabled: Boolean) {
         store.edit { it[DataKeys.AUTO_DOWNLOAD_MEDIA] = enabled }

@@ -27,8 +27,8 @@ android {
         applicationId = "com.torxone.app"
         minSdk = 26
         targetSdk = 36
-        versionCode = 17
-        versionName = "0.1.3"
+        versionCode = 18
+        versionName = "0.1.4"
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
         buildConfigField("String", "TORX_STUN_URLS", buildConfigString("TORX_STUN_URLS"))
         buildConfigField("String", "TORX_TURN_URLS", buildConfigString("TORX_TURN_URLS"))
@@ -156,6 +156,12 @@ dependencies {
 
     // â”€â”€ WebRTC (media engine for voice/video calls) â”€â”€
     implementation("io.getstream:stream-webrtc-android:1.3.10")
+
+    constraints {
+        implementation("com.google.guava:guava:33.7.2-android") {
+            because("Mitigates GHSA-xxph-c9ww-hj94 uncontrolled memory allocation in Guava deserialization")
+        }
+    }
 
     // â”€â”€ Testing â”€â”€
     testImplementation("junit:junit:4.13.2")

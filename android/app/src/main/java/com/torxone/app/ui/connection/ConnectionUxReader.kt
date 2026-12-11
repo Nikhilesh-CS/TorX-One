@@ -31,7 +31,8 @@ class ConnectionUxReader(
     private val torState: StateFlow<TorConnectionState>,
     private val nearby: NearbyTransport,
     context: Context? = null,
-    private val isSendingPaused: suspend (String) -> Boolean = { false }
+    private val isSendingPaused: suspend (String) -> Boolean = { false },
+    private val localSigningKey: suspend () -> ByteArray? = { null }
 ) {
     private val connectivity = context?.applicationContext?.getSystemService(ConnectivityManager::class.java)
 
@@ -100,13 +101,19 @@ class ConnectionUxReader(
         val pendingMessages = db.featureDao().pendingMessageCount(conversationId)
         val pendingControls = db.featureDao().pendingControlCount(conversationId)
         val snapshot = ConnectionUxPresentation.create(internet, internetValidated, paths,
-            contact?.let { it.verificationState == "VERIFIED" },
+            contact?.let {
+                val local = if (it.verificationState.startsWith("SAFETY_V1:")) localSigningKey() else null
+                local?.size == 32 && it.signingPublicKey.size == 32 && it.verificationState ==
+                    com.torxone.app.identity.IdentityCrypto.safetyNumberBinding(local, it.signingPublicKey)
+            },
             relationshipId?.let { session?.state == "ACTIVE" },
             pendingMessages, searching, isSendingPaused(conversationId),
             pendingControls, torRetryAvailable = currentTorState is TorConnectionState.Failed ||
                 currentTorState == TorConnectionState.Stopped)
         if (snapshot.sendingPaused) return snapshot
-        val rows = db.outboxDao().getPending().filter { it.conversationId == conversationId }
+        val rows = db.outboxDao().getPending().filter {
+            it.conversationId == conversationId && (relationshipId == null || it.relationshipId == relationshipId)
+        }
         val head = rows.filter { it.applicationSequence != null }.minByOrNull { it.applicationSequence!! }
             ?: rows.minByOrNull { it.createdAt }
         val terminalHead = ConnectionUxPresentation.terminalOrderedHead(head?.status, head?.applicationSequence)
@@ -129,7 +136,7 @@ class ConnectionUxReader(
                 "The peer has not confirmed delivery. A bounded retry is scheduled; later ordered messages wait for this message."
             else -> null
         }
-        return state?.let { snapshot.copy(headline = it.first, detail = it.second) } ?: snapshot
+        return state?.let { snapshot.copy(headline = it.first, detail = it.second, repairAvailable = terminalHead != null) } ?: snapshot
     }
 
     private fun torLabel(state: TorConnectionState): String = when (state) {

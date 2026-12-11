@@ -19,12 +19,19 @@ class TorTransport(
 ) : Transport, AddressableTransport, RecoverableTransport {
     override val type = TransportType.TOR
     private val peers = TorPeerConnectionManager(keepAliveEnabled = true, mayKeepAlive = relationshipActive)
+    private val controlPeers = TorPeerConnectionManager(maxPeers = 8, maxActive = 4, maxCallers = 32)
     fun setUserActive(active: Boolean) = peers.setUserActive(active)
 
-    fun closePendingConnections() { peers.closeAll() }
-    override fun invalidate(destination: TransportDestination) {
-        peers.invalidate(destination.relationshipId ?: relationshipForQueue(destination.address) ?: "bootstrap:${destination.address}")
+    fun closePendingConnections() {
+        peers.closeAll()
+        controlPeers.closeAll()
     }
+    override fun invalidate(destination: TransportDestination) {
+        val key = destination.relationshipId ?: relationshipForQueue(destination.address) ?: "bootstrap:${destination.address}"
+        lane(destination).invalidate(key)
+    }
+
+    private fun lane(destination: TransportDestination) = if (destination.deliveryControl) controlPeers else peers
 
     private fun route(destination: TransportDestination): TorRoute? {
         val relationship = destination.relationshipId ?: relationshipForQueue(destination.address)
@@ -66,7 +73,7 @@ class TorTransport(
                 ?: return@withContext TransportResult.Failed(type, "No Tor route for destination")
             try {
                 val relationship = destination.relationshipId ?: relationshipForQueue(destination.address)
-                peers.send(relationship ?: "bootstrap:${destination.address}", route,
+                lane(destination).send(relationship ?: "bootstrap:${destination.address}", route,
                     state.socksPort, state.onionAddress, payload, destination)
                 TransportResult.Accepted(type)
             } catch (e: Exception) {

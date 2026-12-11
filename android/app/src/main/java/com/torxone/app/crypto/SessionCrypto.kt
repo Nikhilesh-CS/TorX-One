@@ -4,7 +4,8 @@ import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
-import kotlinx.coroutines.cancel
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.isActive
 import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.launch
 import java.util.concurrent.ConcurrentHashMap
@@ -136,34 +137,45 @@ class SessionActor(
     private val sessionStore: SessionStore,
     private val scope: CoroutineScope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
 ) {
-    private val channel = Channel<SessionCommand>(capacity = 64)
-
-    init {
-        scope.launch {
-            for (command in channel) {
-                try {
-                    handleCommand(command)
-                } catch (e: Throwable) {
-                    when (command) {
-                        is SessionCommand.Encrypt -> command.response.completeExceptionally(e)
-                        is SessionCommand.Decrypt -> command.response.completeExceptionally(e)
-                        is SessionCommand.Initialize -> command.response.completeExceptionally(e)
-                        is SessionCommand.SaveState -> command.response.completeExceptionally(e)
-                        is SessionCommand.HasSession -> command.response.completeExceptionally(e)
-                        is SessionCommand.Reset -> command.response.completeExceptionally(e)
-                    }
-                }
+    private val closed = CancellationException("Secure session actor closed")
+    private val channel = Channel<SessionCommand>(capacity = 64, onUndeliveredElement = {
+        fail(it, closed)
+    })
+    private val worker = scope.launch {
+        for (command in channel) {
+            try {
+                handleCommand(command)
+            } catch (failure: Throwable) {
+                fail(command, failure)
+                if (failure is CancellationException && !isActive) throw failure
             }
         }
+    }.also { job ->
+        job.invokeOnCompletion { channel.cancel(closed) }
     }
 
     fun close() {
-        channel.close()
-        scope.cancel()
+        channel.cancel(closed)
+        worker.cancel(closed)
+    }
+
+    internal fun onClosed(action: () -> Unit) {
+        worker.invokeOnCompletion { action() }
     }
 
     suspend fun send(command: SessionCommand) {
         channel.send(command)
+    }
+
+    private fun fail(command: SessionCommand, failure: Throwable) {
+        when (command) {
+            is SessionCommand.Encrypt -> command.response.completeExceptionally(failure)
+            is SessionCommand.Decrypt -> command.response.completeExceptionally(failure)
+            is SessionCommand.Initialize -> command.response.completeExceptionally(failure)
+            is SessionCommand.SaveState -> command.response.completeExceptionally(failure)
+            is SessionCommand.HasSession -> command.response.completeExceptionally(failure)
+            is SessionCommand.Reset -> command.response.completeExceptionally(failure)
+        }
     }
 
     private suspend fun handleCommand(cmd: SessionCommand) {
@@ -241,7 +253,10 @@ class DoubleRatchetSessionCrypto(
     }
 
     override fun closeSession(relationshipId: String) {
-        actors.remove(relationshipId)?.close()
+        val actor = actors[relationshipId] ?: return
+        actor.close()
+        // Wait for in-flight persistence before a new actor may handle this relationship.
+        actor.onClosed { actors.remove(relationshipId, actor) }
     }
 
     override suspend fun hasSession(relationshipId: String): Boolean {

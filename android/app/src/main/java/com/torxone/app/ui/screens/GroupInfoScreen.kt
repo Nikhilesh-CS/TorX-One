@@ -81,6 +81,7 @@ fun GroupInfoScreen(
     }
     val canManage = selfRole == GroupMemberRole.OWNER || selfRole == GroupMemberRole.ADMIN
     val isOwner = selfRole == GroupMemberRole.OWNER
+    val canInvite = isOwner && localIdentityId == group?.creatorIdentityId
 
     var showEditTitleDialog by rememberSaveable { mutableStateOf(false) }
     var editTitleText by rememberSaveable { mutableStateOf("") }
@@ -248,7 +249,7 @@ fun GroupInfoScreen(
                             modifier = Modifier.clickable(enabled = !actions.busy) { showMuteDialog = true }
                         )
 
-                        if (canManage) {
+                        if (canInvite) {
                             HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.3f))
                             ListItem(
                                 headlineContent = { Text("Add participants") },
@@ -516,7 +517,7 @@ fun GroupInfoScreen(
     }
 
     // ─── Add Member Sheet ──────────────────────────────────────────────────────
-    if (showAddMemberSheet) {
+    if (showAddMemberSheet && canInvite) {
         val nonMemberContacts = remember(allContacts, activeMembers) {
             val memberIds = activeMembers.map { it.memberIdentityId }.toSet()
             allContacts.filter { it.remoteIdentityId !in memberIds }

@@ -24,7 +24,19 @@ object MediaProtocolCodec {
 
     // ─── MediaDescriptor ──────────────────────────────────────────────
 
+    internal fun validateOutgoingMetadata(fileName: String, mimeType: String) {
+        require(validFileName(fileName) && fileName.toByteArray(Charsets.UTF_8).size <= 255) {
+            "Attachment name is invalid or exceeds 255 UTF-8 bytes"
+        }
+        require(mimeType.length <= 128) { "Invalid MIME type" }
+    }
+
+    private fun validFileName(fileName: String): Boolean =
+        fileName.isNotBlank() && fileName.length <= 255 && '/' !in fileName && '\\' !in fileName &&
+            fileName != "." && fileName != ".."
+
     fun encodeDescriptor(d: MediaDescriptor): ByteArray {
+        validateOutgoingMetadata(d.fileName, d.mimeType)
         require(d.mediaId.matches(Regex("[A-Za-z0-9_-]{1,128}")))
         require(d.fileSize in 1..MAX_MEDIA_BYTES && d.totalChunks in 1..MAX_CHUNK_COUNT)
         require(d.chunkSize in 1..MAX_CHUNK_BYTES)
@@ -93,7 +105,7 @@ object MediaProtocolCodec {
         require(totalChunks.toLong() == (fileSize + 28L + chunkSize - 1) / chunkSize) { "Chunk count does not match media size" }
         require(encryptedSha256.matches(Regex("[A-Fa-f0-9]{64}"))) { "Invalid media hash" }
         require(java.util.Base64.getDecoder().decode(mediaKeyBase64).size == 32) { "Invalid media key length" }
-        require(fileName.isNotBlank() && fileName.length <= 255 && '/' !in fileName && '\\' !in fileName && fileName != "." && fileName != "..") { "Invalid media file name" }
+        require(validFileName(fileName)) { "Invalid media file name" }
         require(mimeType.length <= 128) { "Invalid MIME type" }
         return MediaDescriptor(
             mediaId = mediaId,

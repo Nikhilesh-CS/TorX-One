@@ -21,6 +21,24 @@ object GroupProtocolCodec {
     private const val NAME_CHANGE_MAGIC = 0x5458474E // "TXGN"
     private const val AVATAR_CHANGE_MAGIC = 0x54584741 // "TXGA"
 
+    private const val REJOIN_MAGIC = 0x54585231
+
+    private fun DataOutputStream.writeRejoin(proof: GroupRejoinProof?) {
+        if (proof == null) return
+        writeInt(REJOIN_MAGIC)
+        writeLong(proof.removalEpoch)
+        writeLong(proof.previousEpoch)
+    }
+
+    private fun DataInputStream.readRejoin(): GroupRejoinProof? {
+        if (available() == 0) return null
+        require(readInt() == REJOIN_MAGIC)
+        val removal = readLong()
+        val previous = readLong()
+        require(removal > 0 && previous >= removal && available() == 0)
+        return GroupRejoinProof(removal, previous)
+    }
+
     fun encodeInvite(payload: GroupInvitePayload): ByteArray {
         val baos = ByteArrayOutputStream()
         val dos = DataOutputStream(baos)
@@ -38,6 +56,7 @@ object GroupProtocolCodec {
             dos.writeUTF(m.role.name)
             dos.writeUTF(m.state.name)
         }
+        dos.writeRejoin(payload.rejoin)
         dos.flush()
         return baos.toByteArray()
     }
@@ -54,7 +73,7 @@ object GroupProtocolCodec {
         val creatorIdentity = dis.readUTF()
         val epoch = dis.readLong()
         val inviterIdentity = dis.readUTF()
-        val memberCount = dis.readInt()
+        val memberCount = dis.readInt().also { require(it in 1..128) }
         val membersList = mutableListOf<GroupMemberSnapshot>()
         for (i in 0 until memberCount) {
             val identityId = dis.readUTF()
@@ -70,7 +89,8 @@ object GroupProtocolCodec {
             creatorIdentity = creatorIdentity,
             epoch = epoch,
             inviterIdentity = inviterIdentity,
-            members = membersList
+            members = membersList,
+            rejoin = dis.readRejoin()
         )
     }
 
@@ -83,6 +103,7 @@ object GroupProtocolCodec {
         dos.writeUTF(payload.role.name)
         dos.writeLong(payload.epoch)
         dos.writeUTF(payload.actorIdentity)
+        dos.writeRejoin(payload.rejoin)
         dos.flush()
         return baos.toByteArray()
     }
@@ -96,7 +117,8 @@ object GroupProtocolCodec {
             memberIdentity = dis.readUTF(),
             role = GroupMemberRole.fromString(dis.readUTF()),
             epoch = dis.readLong(),
-            actorIdentity = dis.readUTF()
+            actorIdentity = dis.readUTF(),
+            rejoin = dis.readRejoin()
         )
     }
 

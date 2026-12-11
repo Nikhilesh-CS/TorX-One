@@ -5,6 +5,7 @@ import kotlinx.coroutines.*
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.update
 
 /**
  * CallManager — THE single state-machine authority for all call state.
@@ -31,11 +32,15 @@ class CallManager(
         private const val TAG = "CallManager"
         private const val RINGING_TIMEOUT_MS = 45_000L
         private const val SIGNAL_DELIVERY_TIMEOUT_MS = 150_000L
-        private const val RECONNECT_TIMEOUT_MS = 150_000L
+        private const val RECONNECT_TIMEOUT_MS = 20_000L
+        private const val MAX_TERMINATED_CALL_IDS = 64
     }
 
     private val _activeCall = MutableStateFlow<CallSession?>(null)
     val activeCall: StateFlow<CallSession?> = _activeCall.asStateFlow()
+
+    private val terminatedCallIds = LinkedHashSet<String>()
+    private val terminatedGuard = Any()
 
     private var ringingTimeoutJob: Job? = null
     private var reconnectTimeoutJob: Job? = null
@@ -86,7 +91,7 @@ class CallManager(
             state = CallState.OUTGOING_PREPARING,
             startedAt = System.currentTimeMillis()
         )
-        _activeCall.value = session
+        if (!_activeCall.compareAndSet(null, session)) return null
         Log.i(TAG, "[CALL] Outgoing")
 
         // Signal WebRTC to create offer
@@ -104,7 +109,7 @@ class CallManager(
         val session = _activeCall.value ?: return
         if (session.callId != callId || session.state != CallState.OUTGOING_PREPARING) return
 
-        transition(callId, CallState.OUTGOING_SENDING)
+        if (!_activeCall.compareAndSet(session, session.copy(state = CallState.OUTGOING_SENDING))) return
         try {
             callService.sendCallOffer(session, sdpOffer)
         } catch (error: Exception) {
@@ -139,6 +144,24 @@ class CallManager(
         type: CallType,
         sdpOffer: String
     ): Boolean {
+        if (isTerminatedCall(callId)) {
+            Log.i(TAG, "[CALL] Ignored offer for terminated call; echoing CALL_END")
+            runCatching {
+                val ended = CallSession(
+                    callId = callId,
+                    conversationId = conversationId,
+                    relationshipId = relationshipId,
+                    peerIdentityId = peerIdentityId,
+                    direction = CallDirection.INCOMING,
+                    type = type,
+                    state = CallState.ENDED,
+                    startedAt = System.currentTimeMillis()
+                )
+                callService.sendEnd(ended, CallEndReason.REMOTE_HANGUP)
+            }
+            return false
+        }
+
         val existing = _activeCall.value
         if (existing?.callId == callId && existing.relationshipId == relationshipId &&
             existing.peerIdentityId == peerIdentityId && existing.type == type &&
@@ -150,7 +173,7 @@ class CallManager(
         }
 
         // Busy — already in a call with someone else or same person
-        if (existing != null && existing.state != CallState.OUTGOING_PREPARING) {
+        if (existing != null) {
             // Check for simultaneous-call collision
             if (existing.peerIdentityId == peerIdentityId &&
                 (existing.state == CallState.OUTGOING_SENDING || existing.state == CallState.OUTGOING_CALLING || existing.state == CallState.OUTGOING_RINGING || existing.state == CallState.OUTGOING_PREPARING)
@@ -164,13 +187,6 @@ class CallManager(
             return false
         }
 
-        // Also handle collision if we're in OUTGOING_PREPARING
-        if (existing != null && existing.state == CallState.OUTGOING_PREPARING &&
-            existing.peerIdentityId == peerIdentityId
-        ) {
-            return handleCollision(existing, callId, conversationId, relationshipId, peerIdentityId, type, sdpOffer)
-        }
-
         val session = CallSession(
             callId = callId,
             conversationId = conversationId,
@@ -181,7 +197,10 @@ class CallManager(
             state = CallState.INCOMING_RINGING,
             startedAt = System.currentTimeMillis()
         )
-        _activeCall.value = session
+        if (!_activeCall.compareAndSet(null, session)) {
+            callService.sendBusy(callId, conversationId, relationshipId, peerIdentityId)
+            return false
+        }
 
         // Send RINGING to let caller know we're presenting the call
         callService.sendRinging(session)
@@ -349,8 +368,25 @@ class CallManager(
             return
         }
         val reason = CallEndReason.LOCAL_HANGUP
-        callService.sendEnd(session, reason)
-        endCall(session.callId, reason)
+        val sentInBand = try {
+            callEventListener?.onLocalHangup(session) ?: false
+        } catch (cancelled: CancellationException) {
+            throw cancelled
+        } catch (_: Exception) {
+            false
+        }
+        if (sentInBand) {
+            delay(80)
+        }
+        if (endCall(session.callId, reason)) {
+            try {
+                callService.sendEnd(session, reason)
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (_: Exception) {
+                Log.w(TAG, "Could not queue call hangup")
+            }
+        }
     }
 
     /**
@@ -360,7 +396,7 @@ class CallManager(
         val session = _activeCall.value ?: return
         if (session.callId != callId) return
         Log.e(TAG, "[CALL FAILED] Call failed")
-        _activeCall.value = session.copy(failureMessage = error)
+        if (!_activeCall.compareAndSet(session, session.copy(failureMessage = error))) return
         cancelRingingTimeout()
         cancelReconnectTimeout()
         transition(callId, CallState.FAILED)
@@ -435,12 +471,9 @@ class CallManager(
         _activeCall.compareAndSet(session, session.copy(state = newState))
     }
 
-    private suspend fun endCall(callId: String, reason: CallEndReason) {
-        val session = _activeCall.value ?: return
-        if (session.callId != callId) return
-
-        cancelRingingTimeout()
-        cancelReconnectTimeout()
+    private suspend fun endCall(callId: String, reason: CallEndReason): Boolean {
+        val session = _activeCall.value ?: return false
+        if (session.callId != callId || session.endedAt != null) return false
 
         val now = System.currentTimeMillis()
         val durationMs = session.connectedAt?.let { now - it }
@@ -455,7 +488,20 @@ class CallManager(
             endedAt = now,
             endReason = reason
         )
-        _activeCall.value = endedSession
+        if (!_activeCall.compareAndSet(session, endedSession)) return endCall(callId, reason)
+        recordTerminatedCall(callId)
+        cancelRingingTimeout()
+        cancelReconnectTimeout()
+        try {
+            callEventListener?.onCallEnded(endedSession)
+        } finally {
+            scope.launch {
+                delay(2000)
+                _activeCall.update { current ->
+                    if (current?.callId == callId && current.endedAt != null) null else current
+                }
+            }
+        }
 
         // Persist call history
         val outcome = when (reason) {
@@ -467,20 +513,14 @@ class CallManager(
             CallEndReason.PERMISSION_DENIED -> CallOutcome.FAILED
             CallEndReason.COLLISION_SUPERSEDED -> CallOutcome.FAILED
         }
-        callService.persistCallHistory(endedSession, outcome, durationMs)
-
-        // Signal teardown
-        callEventListener?.onCallEnded(endedSession)
-
-        Log.i(TAG, "[CALL] Ended")
-
-        // Clear after a brief delay so UI can show "Call ended"
-        scope.launch {
-            delay(2000)
-            if (_activeCall.value?.callId == callId) {
-                _activeCall.value = null
-            }
+        try {
+            callService.persistCallHistory(endedSession, outcome, durationMs)
+        } catch (cancelled: CancellationException) {
+            throw cancelled
+        } catch (_: Exception) {
+            Log.w(TAG, "Could not save call history")
         }
+        return true
     }
 
     // ─── Collision Resolution ────────────────────────────────────────────
@@ -508,8 +548,6 @@ class CallManager(
         } else {
             // Their offer wins — cancel ours and accept theirs
             Log.i(TAG, "[COLLISION] They win (peer identity < ours). Superseding our call")
-            callEventListener?.onCallEnded(ourSession)
-
             val session = CallSession(
                 callId = theirCallId,
                 conversationId = conversationId,
@@ -520,7 +558,14 @@ class CallManager(
                 state = CallState.INCOMING_RINGING,
                 startedAt = System.currentTimeMillis()
             )
-            _activeCall.value = session
+            val current = _activeCall.value ?: return false
+            if (current.callId != ourSession.callId || current.endedAt != null ||
+                current.state !in setOf(CallState.OUTGOING_PREPARING, CallState.OUTGOING_SENDING,
+                    CallState.OUTGOING_CALLING, CallState.OUTGOING_RINGING) ||
+                !_activeCall.compareAndSet(current, session)) return false
+            cancelRingingTimeout()
+            cancelReconnectTimeout()
+            callEventListener?.onCallEnded(ourSession)
             callService.sendRinging(session)
             startRingingTimeout(theirCallId)
             callEventListener?.onIncomingCall(session, sdpOffer)
@@ -585,6 +630,21 @@ class CallManager(
         reconnectTimeoutJob = null
     }
 
+    private fun recordTerminatedCall(callId: String) {
+        synchronized(terminatedGuard) {
+            terminatedCallIds.remove(callId)
+            terminatedCallIds.add(callId)
+            while (terminatedCallIds.size > MAX_TERMINATED_CALL_IDS) {
+                val oldest = terminatedCallIds.firstOrNull() ?: break
+                terminatedCallIds.remove(oldest)
+            }
+        }
+    }
+
+    private fun isTerminatedCall(callId: String): Boolean = synchronized(terminatedGuard) {
+        callId in terminatedCallIds
+    }
+
     /**
      * Clean up when application is destroyed.
      */
@@ -598,6 +658,7 @@ class CallManager(
  * Implemented by the component owning the WebRTC peer connection and audio routing.
  */
 interface CallEventListener {
+    fun onLocalHangup(session: CallSession): Boolean = false
     fun onRestartRequested(session: CallSession) {}
     fun onRestartOffer(session: CallSession, sdpOffer: String) {}
     fun onCreateOffer(session: CallSession)

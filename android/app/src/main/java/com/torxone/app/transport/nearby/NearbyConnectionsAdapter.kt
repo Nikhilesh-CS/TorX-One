@@ -10,6 +10,12 @@ import com.google.android.gms.nearby.connection.*
 interface NearbyConnectionsAdapter {
     fun startAdvertising(endpointName: String, serviceId: String, callback: ConnectionLifecycleCallback): Boolean
     fun startDiscovery(serviceId: String, callback: EndpointDiscoveryCallback): Boolean
+    fun startAdvertising(endpointName: String, serviceId: String, callback: ConnectionLifecycleCallback, onResult: (Boolean) -> Unit) {
+        onResult(startAdvertising(endpointName, serviceId, callback))
+    }
+    fun startDiscovery(serviceId: String, callback: EndpointDiscoveryCallback, onResult: (Boolean) -> Unit) {
+        onResult(startDiscovery(serviceId, callback))
+    }
     fun stopAdvertising()
     fun stopDiscovery()
     fun stopAllEndpoints()
@@ -30,17 +36,42 @@ class GmsNearbyConnectionsAdapter(
     }
 
     override fun startAdvertising(endpointName: String, serviceId: String, callback: ConnectionLifecycleCallback): Boolean {
-        val options = AdvertisingOptions.Builder().setStrategy(STRATEGY).build()
-        client.startAdvertising(endpointName, serviceId, callback, options)
-            .addOnFailureListener { e -> Log.e(TAG, "startAdvertising failed") }
+        startAdvertising(endpointName, serviceId, callback) {}
         return true
     }
 
     override fun startDiscovery(serviceId: String, callback: EndpointDiscoveryCallback): Boolean {
+        startDiscovery(serviceId, callback) {}
+        return true
+    }
+
+    override fun startAdvertising(
+        endpointName: String,
+        serviceId: String,
+        callback: ConnectionLifecycleCallback,
+        onResult: (Boolean) -> Unit
+    ) {
+        val options = AdvertisingOptions.Builder().setStrategy(STRATEGY).build()
+        client.startAdvertising(endpointName, serviceId, callback, options)
+            .addOnSuccessListener { onResult(true) }
+            .addOnFailureListener {
+                Log.e(TAG, "startAdvertising failed")
+                onResult(false)
+            }
+    }
+
+    override fun startDiscovery(
+        serviceId: String,
+        callback: EndpointDiscoveryCallback,
+        onResult: (Boolean) -> Unit
+    ) {
         val options = DiscoveryOptions.Builder().setStrategy(STRATEGY).build()
         client.startDiscovery(serviceId, callback, options)
-            .addOnFailureListener { e -> Log.e(TAG, "startDiscovery failed") }
-        return true
+            .addOnSuccessListener { onResult(true) }
+            .addOnFailureListener {
+                Log.e(TAG, "startDiscovery failed")
+                onResult(false)
+            }
     }
 
     override fun stopAdvertising() {

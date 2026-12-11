@@ -37,8 +37,8 @@ class TorXAgent(
     private val outboxStore: OutboxStore,
     private val processedStore: ProcessedEnvelopeStore? = null,
     private val coroutineDispatcher: CoroutineDispatcher = Dispatchers.IO,
-    private val baseRetryDelayMs: Long = 3_000L,
-    private val outboxPollIntervalMs: Long = 1_000L,
+    private val baseRetryDelayMs: Long = 1_500L,
+    private val outboxPollIntervalMs: Long = 300L,
     private val relationshipForQueue: (String) -> String? = { null },
     private val isDeliveryPaused: suspend (DeliveryItem) -> Boolean = { false },
     private val maxLiveAttempts: Int = 8,
@@ -183,7 +183,7 @@ class TorXAgent(
     /** A committed authenticated frame is a recovery signal; unauthenticated headers aren't. */
     fun onAuthenticatedPeerActivity(relationshipId: String) {
         scope.launch {
-            recoverStaleOutboxItems(relationshipId = relationshipId, resumeWaiting = true, waitingOnly = true)
+            recoverStaleOutboxItems(relationshipId = relationshipId, resumeWaiting = true, waitingOnly = false)
             wake()
         }
     }
@@ -248,6 +248,14 @@ class TorXAgent(
         emitUpdate(logicalMessageId, DeliveryStatus.READ)
     }
 
+    internal suspend fun retryFailedHead(deliveryId: String, relationshipId: String) {
+        val head = outboxStore.getByDeliveryId(deliveryId) ?: return
+        if (head.status != DeliveryStatus.FAILED || head.applicationSequence == null ||
+            head.relationshipId != relationshipId || isDeliveryPaused(head)) return
+        // Exact ciphertext and the original application sequence survive the manual retry.
+        outboxStore.updateRetry(deliveryId, 0, clock())
+    }
+
     private suspend fun recoverStaleOutboxItems(conversationId: String? = null, relationshipId: String? = null,
                                               resumeWaiting: Boolean = false, waitingOnly: Boolean = false) {
         try {
@@ -294,113 +302,77 @@ class TorXAgent(
         }
     }
 
+    private fun DeliveryItem.isControl() =
+        applicationSequence == null && (priority >= DeliveryPriority.CONTROL ||
+            (!expectsAck && priority >= DeliveryPriority.HIGH))
+
+    internal suspend fun persistAcknowledgment(
+        deliveryId: String,
+        relationshipId: String,
+        build: () -> DeliveryItem,
+        saveRatchet: suspend () -> Unit
+    ) {
+        // Called from the SessionActor in the same Room transaction as saveRatchet.
+        if (outboxStore.getByDeliveryId(deliveryId) != null) return
+        check(outboxStore.countAcknowledgments(relationshipId) < 64) { "Acknowledgment queue is full" }
+        outboxStore.insert(build())
+        saveRatchet()
+    }
+
     private suspend fun processOutbox() {
-        val destinationJobs = mutableMapOf<String, Job>()
+        val workers = mutableMapOf<Pair<String, Boolean>, Job>()
+        val reportedBlockedHeads = mutableSetOf<String>()
         while (currentCoroutineContext().isActive) {
             try {
-                val pending = outboxStore.getPendingItems()
+                workers.entries.removeAll { it.value.isCompleted }
+                val pending = outboxStore.getPendingItems().groupBy { item ->
+                    val relationship = destination(item).relationshipId
+                    val key = if (relationship != null) "relationship:$relationship" else "queue:${item.queueAddress}"
+                    key to item.isControl()
+                }
+                reportedBlockedHeads.retainAll(pending.values.flatten().filter {
+                    it.applicationSequence != null && isTerminal(it.status)
+                }.mapTo(mutableSetOf()) { it.deliveryId })
+                for ((lane, items) in pending) {
+                    if (lane in workers) continue
+                    val head = items.filter { it.applicationSequence != null }
+                        .minWithOrNull(compareBy<DeliveryItem> { it.applicationSequence }.thenBy { it.createdAt })
+                    if (head != null && isTerminal(head.status) && reportedBlockedHeads.add(head.deliveryId)) {
+                        DeliveryDiagnostics.event("sequence_blocked", head.relationshipId, head.conversationId,
+                            head.deliveryId, head.applicationSequence, state = head.status.name, attempt = head.attemptCount)
+                    }
+                    val now = clock()
+                    val item = if (head != null && !isSchedulingBlocked(head.status) &&
+                        head.nextAttemptAt <= now && !isDeliveryPaused(head)) head
+                    else items.asSequence().filter {
+                        it.applicationSequence == null && !isSchedulingBlocked(it.status) && it.nextAttemptAt <= now
+                    }.sortedWith(compareByDescending<DeliveryItem> { it.priority }.thenBy { it.createdAt })
+                        .firstOrNull { !isDeliveryPaused(it) }
+                    if (item == null) continue
 
-                if (pending.isNotEmpty()) {
-                    // Group by relationship across rotated queues to preserve protocol ordering,
-                    // while deliveries to independent destinations execute concurrently without head-of-line blocking.
-                    val groupedByDestination = pending.groupBy { item ->
-                        val relationship = item.relationshipId.takeIf(String::isNotBlank) ?: relationshipForQueue(item.queueAddress)
-                        if (relationship != null) {
-                            "relationship:$relationship"
-                        } else {
-                            "queue:${item.queueAddress}"
+                    val worker = CoroutineScope(currentCoroutineContext()).launch(start = CoroutineStart.LAZY) {
+                        if (inflightItems.add(item.deliveryId)) {
+                            try {
+                                processDeliveryItem(item)
+                            } catch (cancelled: CancellationException) {
+                                throw cancelled
+                            } catch (_: Exception) {
+                                // A failed retry write must not cancel the scheduling loop.
+                                Log.w(TAG, "Unable to persist delivery attempt")
+                                delay(outboxPollIntervalMs)
+                            } finally {
+                                inflightItems.remove(item.deliveryId)
+                            }
                         }
                     }
-                    destinationJobs.entries.removeAll { !it.value.isActive }
-                        for ((destinationKey, destinationItems) in groupedByDestination) {
-                            if (destinationJobs[destinationKey]?.isActive == true) continue
-                            val orderedHead = destinationItems.filter { it.applicationSequence != null }.minByOrNull { it.applicationSequence!! }
-                            val eligibleControl = destinationItems.any { it.applicationSequence == null && !isSchedulingBlocked(it.status) && it.nextAttemptAt <= clock() && !isDeliveryPaused(it) }
-                            if (!eligibleControl && (orderedHead == null || isSchedulingBlocked(orderedHead.status) || orderedHead.nextAttemptAt > clock() || isDeliveryPaused(orderedHead))) continue
-                            val worker = CoroutineScope(currentCoroutineContext()).launch(start = CoroutineStart.LAZY) {
-                                DeliveryDiagnostics.event("lane_worker_start", destinationItems.firstOrNull()?.relationshipId)
-                                // P0-4: Strict application sequence scheduling
-                                // 1. High-priority non-sequenced traffic can jump ahead where protocol-safe
-                                val highPriorityNonSequenced = destinationItems
-                                    .filter { it.applicationSequence == null && it.priority > DeliveryPriority.NORMAL }
-                                    .filter { !isSchedulingBlocked(it.status) && it.nextAttemptAt <= clock() }
-                                    .filter { !isDeliveryPaused(it) }
-                                    .sortedWith(compareByDescending<DeliveryItem> { it.priority }.thenBy { it.createdAt })
-                                    // Bound each sweep so old control backlogs cannot keep
-                                    // supervisorScope waiting before it sees newly queued work.
-                                    .take(1)
-
-                                for (item in highPriorityNonSequenced) {
-                                    if (!isActive) break
-                                    if (inflightItems.add(item.deliveryId)) {
-                                        try {
-                                            processDeliveryItem(item)
-                                        } catch (e: CancellationException) {
-                                            throw e
-                                        } catch (e: Exception) {
-                                            scheduleFailure(item)
-                                        } finally {
-                                            inflightItems.remove(item.deliveryId)
-                                        }
-                                    }
-                                }
-
-                                // 2. Sequenced durable items MUST transmit strictly by applicationSequence ASC.
-                                // An item with sequence N+1 must not overtake N, and ACK timeout
-                                // retries must remain outstanding until authenticated delivery ACK.
-                                // Retry state must not allow sequence overtaking: if sequence N is in retry backoff, halt.
-                                val sequencedItems = destinationItems
-                                    .filter { it.applicationSequence != null }
-                                    .sortedWith(compareBy<DeliveryItem> { it.applicationSequence }.thenBy { it.createdAt })
-
-                                val head = sequencedItems.firstOrNull()
-                                if (head != null && isActive && !isSchedulingBlocked(head.status) &&
-                                    head.nextAttemptAt <= clock() && inflightItems.add(head.deliveryId)) {
-                                    try { processDeliveryItem(head) }
-                                    catch (cancelled: CancellationException) { throw cancelled }
-                                    catch (_: Exception) { scheduleFailure(head) }
-                                    finally { inflightItems.remove(head.deliveryId) }
-                                }
-                                // Never send N+1 from an old snapshot, even when N's socket accepted bytes.
-                                // Only exact authenticated ACK removal permits a fresh sweep to select N+1.
-
-                                // 3. Remaining normal or low-priority non-sequenced items
-                                val remainingNonSequenced = destinationItems
-                                    .filter { it.applicationSequence == null && it.priority <= DeliveryPriority.NORMAL }
-                                    .filter { !isSchedulingBlocked(it.status) && it.nextAttemptAt <= clock() }
-                                    .filter { !isDeliveryPaused(it) }
-                                    .sortedWith(compareByDescending<DeliveryItem> { it.priority }.thenBy { it.createdAt })
-                                    .take(1)
-
-                                for (item in remainingNonSequenced) {
-                                    if (!isActive) break
-                                    if (inflightItems.add(item.deliveryId)) {
-                                        try {
-                                            processDeliveryItem(item)
-                                        } catch (e: CancellationException) {
-                                            throw e
-                                        } catch (e: Exception) {
-                                            scheduleFailure(item)
-                                        } finally {
-                                            inflightItems.remove(item.deliveryId)
-                                        }
-                                    }
-                                }
-                            }
-                            destinationJobs[destinationKey] = worker
-                            // ACK/enqueue signals can arrive while this worker is still active.
-                            // Recheck after completion rather than adding a polling interval per message.
-                            worker.invokeOnCompletion { error -> if (error == null) sendSignal.trySend(Unit) }
-                            worker.start()
-                        }
+                    workers[lane] = worker
+                    worker.invokeOnCompletion { error -> if (error == null) sendSignal.trySend(Unit) }
+                    worker.start()
                 }
-
-                withTimeoutOrNull(outboxPollIntervalMs) {
-                    sendSignal.receive()
-                }
-            } catch (e: CancellationException) {
-                throw e
-            } catch (e: Exception) {
+                withTimeoutOrNull(outboxPollIntervalMs) { sendSignal.receive() }
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (_: Exception) {
                 Log.e(TAG, "Outbox processing failed")
                 delay(outboxPollIntervalMs)
             }
@@ -435,7 +407,7 @@ class TorXAgent(
                     item.deliveryId, item.applicationSequence, state = "WAITING_FOR_PEER", attempt = item.attemptCount)
                 return false
             }
-            DeliveryDiagnostics.event("outbox_selected", item.relationshipId, item.conversationId, item.deliveryId,
+            DeliveryDiagnostics.event(if (item.isControl() && !item.expectsAck && item.priority != DeliveryPriority.CONTROL) "ack_selected" else "outbox_selected", item.relationshipId, item.conversationId, item.deliveryId,
                 item.applicationSequence, state = item.status.name, attempt = item.attemptCount + 1)
             if (item.status == DeliveryStatus.TRANSPORT_ACCEPTED)
                 transportRouter.onAckTimeout(destination(item), acceptedTransports.remove(item.deliveryId))
@@ -479,7 +451,7 @@ class TorXAgent(
                         acceptedTransports.remove(item.deliveryId)
                         outboxStore.removeByDeliveryId(item.deliveryId)
                         state.acknowledged = true
-                        emitUpdate(item.logicalMessageId, DeliveryStatus.DELIVERED)
+                        emitUpdate(item.logicalMessageId, DeliveryStatus.TRANSPORT_ACCEPTED)
                     } else {
                         // Schedule next attempt with backoff in case ACK is lost on the wire.
                         val ackTimeout = minOf(receiverAckTimeoutMs * (1L shl item.attemptCount.coerceIn(0, 4)), MAX_RETRY_DELAY_MS)
@@ -507,7 +479,8 @@ class TorXAgent(
 
     private fun destination(item: DeliveryItem) = TransportDestination(item.queueAddress,
         relationshipId = item.relationshipId.takeIf(String::isNotBlank) ?: relationshipForQueue(item.queueAddress),
-        deliveryId = item.deliveryId, conversationId = item.conversationId, applicationSequence = item.applicationSequence)
+        deliveryId = item.deliveryId, conversationId = item.conversationId, applicationSequence = item.applicationSequence,
+        deliveryControl = item.isControl())
 
     private fun isTerminal(status: DeliveryStatus) =
         status == DeliveryStatus.FAILED || status == DeliveryStatus.EXPIRED
@@ -575,6 +548,9 @@ data class DeliveryUpdate(
 interface OutboxStore {
     suspend fun insert(item: DeliveryItem)
     suspend fun getPendingItems(): List<DeliveryItem>
+    suspend fun countAcknowledgments(relationshipId: String): Int = getPendingItems().count {
+        it.relationshipId == relationshipId && it.priority == DeliveryPriority.ACK
+    }
     suspend fun getByDeliveryId(deliveryId: String): DeliveryItem? =
         getPendingItems().firstOrNull { it.deliveryId == deliveryId }
     suspend fun updateStatus(deliveryId: String, status: DeliveryStatus)

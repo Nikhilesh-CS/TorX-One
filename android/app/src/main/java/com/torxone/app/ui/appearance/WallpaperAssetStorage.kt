@@ -81,6 +81,21 @@ class WallpaperAssetStorage(private val context: Context) {
         } finally { temp.delete() }
         id
     }
+    internal suspend fun deriveCropAccent(id: String, crop: WallpaperCrop, viewportAspect: Float): String? =
+        withContext(Dispatchers.IO) {
+            val bitmap = decode(id, maxDimension = 160) ?: return@withContext null
+            try {
+                val bounds = crop.samplingBounds(bitmap.width, bitmap.height, viewportAspect)
+                val width = bounds.right - bounds.left
+                val height = bounds.bottom - bounds.top
+                val pixels = IntArray(width * height)
+                bitmap.getPixels(pixels, 0, width, bounds.left, bounds.top, width, height)
+                WallpaperAccent.choose(pixels).name
+            } finally {
+                bitmap.recycle()
+            }
+        }
+
     suspend fun decode(id: String?, maxDimension: Int = 1600): Bitmap? = withContext(Dispatchers.IO) {
         val file = resolve(id) ?: return@withContext null
         val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }

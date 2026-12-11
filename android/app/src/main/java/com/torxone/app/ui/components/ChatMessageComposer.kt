@@ -20,6 +20,8 @@ import com.torxone.app.chat.MessageUiModel
 import com.torxone.app.chat.VoiceRecordingState
 import com.torxone.app.data.entity.MessageDirection
 import com.torxone.app.media.VoiceNoteHelper
+import com.torxone.app.ui.appearance.ChatPalette
+import com.torxone.app.ui.appearance.readableOn
 
 @Composable
 internal fun ChatMessageComposer(
@@ -38,13 +40,25 @@ internal fun ChatMessageComposer(
     onSendRecording: () -> Unit,
     showVoiceNote: Boolean = true,
     isSending: Boolean = false,
-    onCameraClick: (() -> Unit)? = null
+    onCameraClick: (() -> Unit)? = null,
+    chatPalette: ChatPalette? = null,
+    framed: Boolean = false,
+    surfaceStyle: String = "TONAL",
+    previewOnly: Boolean = false,
+    containerColor: Color? = chatPalette?.composer
 ) {
+    val appColors = MaterialTheme.colorScheme
+    val composerColors = chatPalette?.frameScheme(appColors, chatPalette.composer) ?: appColors
+    MaterialTheme(colorScheme = composerColors) {
     Surface(
         modifier = Modifier.fillMaxWidth(),
-        tonalElevation = 4.dp
+        color = containerColor ?: composerColors.surface,
+        tonalElevation = if (chatPalette == null || surfaceStyle == "ELEVATED") 4.dp else 0.dp
     ) {
         Column {
+            if ((framed || surfaceStyle == "ELEVATED") && chatPalette != null) {
+                HorizontalDivider(color = chatPalette.divider)
+            }
             // Reply Preview Banner
             if (replyingTo != null) {
                 Surface(
@@ -89,7 +103,7 @@ internal fun ChatMessageComposer(
             // Edit Preview Banner
             if (editingMessage != null) {
                 Surface(
-                    color = MaterialTheme.colorScheme.secondaryContainer.copy(alpha = 0.7f),
+                    color = chatPalette?.input ?: MaterialTheme.colorScheme.secondaryContainer.copy(alpha = 0.7f),
                     modifier = Modifier.fillMaxWidth()
                 ) {
                     Row(
@@ -174,7 +188,8 @@ internal fun ChatMessageComposer(
 
                     TextField(
                         value = text,
-                        onValueChange = onTextChange,
+                        onValueChange = { if (!previewOnly) onTextChange(it) },
+                        readOnly = previewOnly,
                         modifier = Modifier.weight(1f),
                         placeholder = {
                             Text(if (editingMessage != null) "Edit message..." else "Message...")
@@ -182,8 +197,12 @@ internal fun ChatMessageComposer(
                         shape = RoundedCornerShape(24.dp),
                         maxLines = 5,
                         colors = TextFieldDefaults.colors(
-                            focusedContainerColor = MaterialTheme.colorScheme.surfaceContainerHighest,
-                            unfocusedContainerColor = MaterialTheme.colorScheme.surfaceContainerHighest,
+                            focusedContainerColor = chatPalette?.input ?: appColors.surfaceContainerHighest,
+                            unfocusedContainerColor = chatPalette?.input ?: appColors.surfaceContainerHighest,
+                            focusedTextColor = readableOn(appColors.onSurface, chatPalette?.input ?: appColors.surfaceContainerHighest),
+                            unfocusedTextColor = readableOn(appColors.onSurface, chatPalette?.input ?: appColors.surfaceContainerHighest),
+                            focusedPlaceholderColor = readableOn(appColors.onSurfaceVariant, chatPalette?.input ?: appColors.surfaceContainerHighest),
+                            unfocusedPlaceholderColor = readableOn(appColors.onSurfaceVariant, chatPalette?.input ?: appColors.surfaceContainerHighest),
                             focusedIndicatorColor = Color.Transparent,
                             unfocusedIndicatorColor = Color.Transparent
                         )
@@ -225,4 +244,5 @@ internal fun ChatMessageComposer(
             }
         }
     }
+}
 }

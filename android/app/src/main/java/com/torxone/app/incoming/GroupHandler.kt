@@ -42,17 +42,31 @@ class GroupHandler(
             val metadata = envelope.groupMetadata ?: return false
             if (metadata.groupId != payload.groupId || envelope.conversationId != payload.groupId) return false
             if (payload.inviterIdentity != envelope.senderIdentity || payload.epoch <= 0L) return false
+            if (payload.members.map { it.identityId }.distinct().size != payload.members.size) return false
             val senderSnapshot = payload.members.firstOrNull { it.identityId == envelope.senderIdentity } ?: return false
             if (senderSnapshot.state != GroupMemberState.ACTIVE ||
                 (senderSnapshot.role != GroupMemberRole.OWNER && senderSnapshot.role != GroupMemberRole.ADMIN)
             ) return false
-            if (payload.members.none { it.identityId == localIdentityId && it.state == GroupMemberState.ACTIVE }) return false
+            val localSnapshot = payload.members.firstOrNull { it.identityId == localIdentityId } ?: return false
+            if (localSnapshot.state != GroupMemberState.ACTIVE || localSnapshot.role == GroupMemberRole.OWNER) return false
 
             val existingGroup = groupDao.getById(payload.groupId)
             val creating = envelope.messageType == com.torxone.app.protocol.MessageType.GROUP_CREATE
-            if (creating) {
+            val rejoin = payload.rejoin
+            if (rejoin != null) {
+                if (creating || existingGroup == null || existingGroup.creatorIdentityId != payload.creatorIdentity ||
+                    payload.creatorIdentity != envelope.senderIdentity || senderSnapshot.role != GroupMemberRole.OWNER ||
+                    payload.epoch != rejoin.previousEpoch + 1 || payload.epoch <= existingGroup.epoch) return false
+                val former = groupMemberDao.getMember(payload.groupId, localIdentityId) ?: return false
+                val issuer = groupMemberDao.getMember(payload.groupId, envelope.senderIdentity) ?: return false
+                if (former.state !in setOf(GroupMemberState.LEFT.name, GroupMemberState.REMOVED.name) ||
+                    former.removedEpoch != rejoin.removalEpoch || issuer.relationshipId != connection.relationshipId) return false
+                val known = groupMemberDao.getMembers(payload.groupId).map { it.memberIdentityId }
+                if (!payload.members.map { it.identityId }.containsAll(known)) return false
+            } else if (creating) {
                 if (existingGroup != null || payload.epoch != 1L || payload.creatorIdentity != envelope.senderIdentity ||
-                    senderSnapshot.role != GroupMemberRole.OWNER
+                    senderSnapshot.role != GroupMemberRole.OWNER ||
+                    payload.members.any { it.role == GroupMemberRole.OWNER && it.identityId != payload.creatorIdentity }
                 ) return false
             } else {
                 if (existingGroup == null) {
@@ -140,19 +154,22 @@ class GroupHandler(
                     conversationDao.upsert(conversation)
                     groupDao.upsert(group)
                     groupMemberDao.upsertAll(memberEntities)
+                } else if (rejoin != null) {
+                    conversationDao.upsert(conversationDao.getById(payload.groupId)?.copy(
+                        title = payload.title, avatarHash = payload.avatarHash) ?: conversation)
+                    groupDao.upsert(group.copy(createdAt = existingGroup.createdAt))
+                    val previous = groupMemberDao.getMembers(payload.groupId).associateBy { it.memberIdentityId }
+                    val merged = memberEntities.map { member ->
+                        val saved = previous[member.memberIdentityId]
+                        if (member.memberIdentityId == localIdentityId || saved == null || saved.state != member.state ||
+                            saved.role != member.role || saved.relationshipId != member.relationshipId) member else saved
+                    }
+                    groupMemberDao.upsertAll(merged)
                 } else {
                     groupDao.updateEpoch(payload.groupId, payload.epoch, now)
                     groupMemberDao.upsert(memberEntities.single { it.memberIdentityId == localIdentityId })
                 }
             }
-
-            notificationManager?.handleIncomingTextMessage(
-                conversationId = payload.groupId,
-                messageId = envelope.logicalMessageId,
-                senderId = envelope.senderIdentity,
-                text = "Added you to group: ${payload.title}",
-                timestamp = envelope.timestamp
-            )
 
             true
         } catch (e: Exception) {
@@ -184,6 +201,15 @@ class GroupHandler(
                 return false
             }
 
+            if (payload.role == GroupMemberRole.OWNER) return false
+            val existingMember = groupMemberDao.getMember(payload.groupId, payload.memberIdentity)
+            val rejoin = payload.rejoin
+            if (rejoin != null) {
+                if (existingMember == null || existingMember.state !in setOf(GroupMemberState.LEFT.name, GroupMemberState.REMOVED.name) ||
+                    existingMember.removedEpoch != rejoin.removalEpoch || group.epoch != rejoin.previousEpoch ||
+                    payload.actorIdentity != group.creatorIdentityId || envelope.senderIdentity != payload.actorIdentity) return false
+            } else if (existingMember != null &&
+                (existingMember.state != GroupMemberState.INVITED.name || existingMember.role != payload.role.name)) return false
             val isSelfJoin = payload.actorIdentity.isBlank() || payload.actorIdentity == payload.memberIdentity
             if (isSelfJoin) {
                 // Self-join: sender MUST match member identity
@@ -191,8 +217,7 @@ class GroupHandler(
                     Log.w(TAG, "Rejecting self-join: sender != member")
                     return false
                 }
-                val existing = groupMemberDao.getMember(payload.groupId, payload.memberIdentity)
-                if (existing == null || existing.state != GroupMemberState.INVITED.name) {
+                if (existingMember == null) {
                     Log.w(TAG, "Rejecting self-join: member is not invited")
                     return false
                 }
@@ -216,8 +241,9 @@ class GroupHandler(
             val now = System.currentTimeMillis()
 
             val memberContact = contactDao.getByRemoteIdentityId(payload.memberIdentity)
-            if (memberContact == null || memberContact.relationshipId.isBlank()) {
-                Log.w(TAG, "Rejecting member joined: no pairwise relationship")
+            if (memberContact == null || memberContact.relationshipId.isBlank() ||
+                (rejoin != null && existingMember?.relationshipId != memberContact.relationshipId)) {
+                Log.w(TAG, "Rejecting member joined: no matching pairwise relationship")
                 return false
             }
             if (payload.memberIdentity == envelope.senderIdentity &&

@@ -39,7 +39,7 @@ fun ContactInviteDialog(
 ) {
     val uiState by viewModel.uiState.collectAsState()
     val context = LocalContext.current
-    var selectedTab by remember { mutableIntStateOf(0) }
+    var selectedTab by remember { mutableIntStateOf(if (uiState.repairRelationshipId != null) 1 else 0) }
     var pasteInviteText by remember { mutableStateOf("") }
 
     LaunchedEffect(Unit) {
@@ -76,7 +76,11 @@ fun ContactInviteDialog(
                 horizontalAlignment = Alignment.CenterHorizontally,
                 verticalArrangement = Arrangement.spacedBy(16.dp)
             ) {
-                // Verification Confirmation Step (Section 6)
+                if (uiState.repairRelationshipId != null) {
+                    Text("Set up a fresh secure pairing", style = MaterialTheme.typography.titleLarge)
+                    Text("Scan a fresh invite from this same contact. Older queued messages remain saved in their original pairing and are never sent automatically through the new one.",
+                        style = MaterialTheme.typography.bodyMedium)
+                }
                 if (uiState.pendingEndpointUpdate != null) {
                     val pending = uiState.pendingEndpointUpdate!!
                     Text("Update ${pending.contact.displayName}'s address?", style = MaterialTheme.typography.titleLarge)

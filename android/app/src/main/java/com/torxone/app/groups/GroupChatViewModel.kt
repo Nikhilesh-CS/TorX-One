@@ -465,35 +465,24 @@ class GroupChatViewModel(
         }
     }
 
-    fun sendImage(fileName: String, bytes: ByteArray, mimeType: String) {
-        if (!_uiState.value.isParticipantActive) return
-        viewModelScope.launch {
-            try {
-                if (mediaService != null) {
-                    val isVideo = mimeType.startsWith("video/")
-                    sendGroupMedia(if (isVideo) MediaType.VIDEO else MediaType.IMAGE, fileName, mimeType, bytes)
-                } else {
-                    groupService.sendGroupText(groupId, "📷 $fileName")
-                }
-            } catch (e: Exception) {
-                _uiState.update { it.copy(error = e.message) }
-            }
-        }
+    suspend fun sendAttachment(attachment: com.torxone.app.ui.components.PendingAttachment) {
+        check(_uiState.value.isParticipantActive) { "You are no longer an active member" }
+        val service = requireNotNull(mediaService) { "Media service unavailable" }
+        val group = groupDao.getById(groupId) ?: error("Group no longer exists")
+        val recipients = groupMemberDao.getActiveMembers(groupId)
+            .filter { it.memberIdentityId != localIdentityId }
+            .map { MediaService.GroupMediaRecipient(it.memberIdentityId, it.relationshipId) }
+        val reply = _uiState.value.replyingTo
+        service.sendPickedGroupAttachment(
+            groupId, group.epoch, localIdentityId, recipients, attachment.type,
+            requireNotNull(attachment.uri) { "Select the attachment again" }, attachment.name,
+            attachment.mimeType, attachment.messageId, reply?.logicalMessageId
+        )
+        _uiState.update { if (it.replyingTo == reply) it.copy(replyingTo = null) else it }
     }
 
-    fun sendDocument(fileName: String, bytes: ByteArray, mimeType: String) {
-        if (!_uiState.value.isParticipantActive) return
-        viewModelScope.launch {
-            try {
-                if (mediaService != null) {
-                    sendGroupMedia(MediaType.DOCUMENT, fileName, mimeType, bytes)
-                } else {
-                    groupService.sendGroupText(groupId, "📄 $fileName")
-                }
-            } catch (e: Exception) {
-                _uiState.update { it.copy(error = e.message) }
-            }
-        }
+    fun discardAttachment(messageId: String) {
+        viewModelScope.launch { mediaService?.discardPickedAttachment(messageId) }
     }
 
     private suspend fun sendGroupMedia(
@@ -571,12 +560,12 @@ class GroupChatViewModel(
             voiceNoteRecorder?.cancelRecording()
             return
         }
-        val result = voiceNoteRecorder?.stopRecording()
-        if (result == null) {
-            _uiState.update { it.copy(error = "Audio recording failed or microphone was unavailable") }
-            return
-        }
         viewModelScope.launch {
+            val result = voiceNoteRecorder?.stopRecording()
+            if (result == null) {
+                _uiState.update { it.copy(error = "Audio recording failed or microphone was unavailable") }
+                return@launch
+            }
             try {
                 sendGroupMedia(MediaType.VOICE_NOTE, "voice_note.wav", "audio/wav", result.audioData, result.durationMs, result.waveform)
             } catch (error: Exception) {

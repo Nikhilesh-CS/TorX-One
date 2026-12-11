@@ -208,6 +208,10 @@ class EndToEndPipelineTest {
 
     class InMemoryOutboxDao(val store: InMemoryOutboxStore) : OutboxDao {
         override suspend fun getByDeliveryId(deliveryId: String) = getPending().firstOrNull { it.deliveryId == deliveryId }
+        override suspend fun countAcknowledgments(relationshipId: String): Int = getPending().count {
+            it.relationshipId == relationshipId && it.priority == com.torxone.app.agent.DeliveryPriority.ACK
+        }
+
         override suspend fun getPending(): List<OutboxEntity> {
             return store.getPendingItems().map {
                 OutboxEntity(

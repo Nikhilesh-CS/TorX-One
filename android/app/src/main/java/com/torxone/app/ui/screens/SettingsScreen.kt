@@ -5,10 +5,13 @@ import androidx.compose.foundation.selection.toggleable
 import androidx.compose.ui.semantics.Role
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.saveable.rememberSaveableStateHolder
+import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
+import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
 import androidx.compose.material.icons.filled.*
@@ -16,10 +19,16 @@ import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.unit.dp
 import com.torxone.app.transport.lora.RadioConnectionState
 import com.torxone.app.transport.halow.HaLowConnectionState
+import com.torxone.app.ui.appearance.ChatAppearance
+import com.torxone.app.ui.appearance.ChatPalette
+import com.torxone.app.ui.appearance.chatBubbleShape
+import com.torxone.app.ui.appearance.rememberChatPalette
 
 /**
  * Settings screen — full control center for the app.
@@ -75,7 +84,8 @@ fun SettingsScreen(
     accentId: String = "SAGE",
     fontSize: String = "MEDIUM",
     onChatDefaultsClick: (() -> Unit)? = null,
-    onUpdatesClick: (() -> Unit)? = null
+    onUpdatesClick: (() -> Unit)? = null,
+    defaultChatAppearance: ChatAppearance = ChatAppearance()
 ) {
     val settingsContext = androidx.compose.ui.platform.LocalContext.current
     var page by rememberSaveable { mutableStateOf(SettingsPage.ROOT) }
@@ -118,15 +128,44 @@ fun SettingsScreen(
                         SettingsToggle("Screen security", "Block screenshots and hide content in recents", screenSecurityEnabled) { onSecurityChange("screenSecurity", it) }
                     }
                     SettingsPage.CHATS -> {
+                        onChatDefaultsClick?.let { openChatAppearance ->
+                            SettingsChatAppearanceCard(
+                                appearance = defaultChatAppearance,
+                                onClick = openChatAppearance,
+                                modifier = Modifier.padding(horizontal = 20.dp, vertical = 10.dp)
+                            )
+                        }
                         onSavedMessages?.let { SettingsNavigationRow("Starred messages", "Messages you want to keep handy", Icons.Default.Star, it) }
                         onSearchMessages?.let { SettingsNavigationRow("Search messages", "Find text, links and attachments", Icons.Default.Search, it) }
-                        onChatDefaultsClick?.let { SettingsNavigationRow("Default chat theme", "Wallpaper and bubbles for your chats", Icons.Default.Wallpaper, it) }
                     }
                     SettingsPage.APPEARANCE -> {
-                        SettingsThemeRow(themeMode) { onAppearanceChange("theme", it) }
-                        com.torxone.app.ui.components.SettingsAppearanceControls(themeSource, accentId, fontSize,
-                            onAppearanceChange, Modifier.padding(horizontal = 24.dp, vertical = 8.dp))
-                        onChatDefaultsClick?.let { SettingsNavigationRow("Default chat theme", "Wallpaper and bubbles for your chats", Icons.Default.Wallpaper, it) }
+                        onChatDefaultsClick?.let { openChatAppearance ->
+                            SettingsChatAppearanceCard(
+                                appearance = defaultChatAppearance,
+                                onClick = openChatAppearance,
+                                modifier = Modifier.padding(horizontal = 20.dp, vertical = 10.dp)
+                            )
+                        }
+                        Surface(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(horizontal = 20.dp, vertical = 6.dp),
+                            shape = RoundedCornerShape(18.dp),
+                            color = MaterialTheme.colorScheme.surfaceContainerLow,
+                            border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.55f))
+                        ) {
+                            Column(modifier = Modifier.padding(vertical = 12.dp)) {
+                                SettingsThemeRow(themeMode) { onAppearanceChange("theme", it) }
+                                SettingsDivider()
+                                com.torxone.app.ui.components.SettingsAppearanceControls(
+                                    themeSource,
+                                    accentId,
+                                    fontSize,
+                                    onAppearanceChange,
+                                    Modifier.padding(horizontal = 16.dp, vertical = 8.dp)
+                                )
+                            }
+                        }
                     }
                     SettingsPage.NOTIFICATIONS -> {
                         SettingsToggle("Message notifications", "Alerts for new messages", notificationsEnabled) { onNotificationChange("enabled", it) }
@@ -165,8 +204,8 @@ private enum class SettingsPage(val title: String, val subtitle: String, val ico
     ROOT("Settings", "", Icons.Default.Settings),
     PRIVACY("Privacy", "Visibility and read receipts", Icons.Default.Lock),
     SECURITY("Security", "App lock and screen protection", Icons.Default.Security),
-    CHATS("Chats", "Starred messages and search", Icons.Default.Chat),
-    APPEARANCE("Appearance", "Theme, accent and text size", Icons.Default.Palette),
+    CHATS("Chats", "Default chat theme, starred & search", Icons.Default.Chat),
+    APPEARANCE("Appearance", "Chat themes, wallpapers, dark mode & text", Icons.Default.Palette),
     NOTIFICATIONS("Notifications", "Sounds and message previews", Icons.Default.Notifications),
     STORAGE("Storage & data", "Media downloads", Icons.Default.Storage),
     CONNECTIONS("Connections", "Nearby and external hardware", Icons.Default.WifiTethering),
@@ -179,6 +218,112 @@ private fun SettingsNavigationRow(title: String, subtitle: String, icon: ImageVe
     ListItem(headlineContent = { Text(title) }, supportingContent = { Text(subtitle) },
         leadingContent = { Icon(icon, null) }, trailingContent = { Icon(Icons.Default.ChevronRight, null) },
         modifier = Modifier.fillMaxWidth().heightIn(min = 64.dp).clickable(onClickLabel = "Open $title", onClick = onClick))
+}
+
+@Composable
+private fun SettingsChatAppearanceCard(
+    appearance: ChatAppearance,
+    onClick: () -> Unit,
+    modifier: Modifier = Modifier
+) {
+    val norm = remember(appearance) { appearance.normalized() }
+    val palette = rememberChatPalette(norm)
+    val styleName = if (norm.isDepth) "Depth" else "Minimal"
+    val lookName = ChatAppearance.lookDisplayName(norm.preset)
+    val summary = buildString {
+        append("$lookName · $styleName style")
+        if (norm.wallpaperType != "NONE") {
+            append(" · ${norm.wallpaperType.lowercase().replaceFirstChar { it.titlecase() }} wallpaper")
+        }
+    }
+
+    Surface(
+        onClick = onClick,
+        modifier = modifier.fillMaxWidth(),
+        shape = RoundedCornerShape(20.dp),
+        color = MaterialTheme.colorScheme.surfaceContainerLow,
+        border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.65f)),
+        tonalElevation = 1.dp
+    ) {
+        Column(
+            modifier = Modifier.padding(16.dp),
+            verticalArrangement = Arrangement.spacedBy(12.dp)
+        ) {
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(12.dp)
+            ) {
+                // Live mini conversation swatch showing current default chat look
+                Box(
+                    modifier = Modifier
+                        .size(width = 76.dp, height = 64.dp)
+                        .clip(RoundedCornerShape(14.dp))
+                        .background(
+                            if (norm.isDepth) {
+                                Brush.verticalGradient(listOf(palette.wallpaper, palette.wallpaperSecondary))
+                            } else {
+                                Brush.verticalGradient(listOf(palette.wallpaper, palette.wallpaper))
+                            }
+                        )
+                        .clip(RoundedCornerShape(14.dp))
+                ) {
+                    Column(Modifier.fillMaxSize()) {
+                        Box(
+                            Modifier
+                                .fillMaxWidth()
+                                .height(10.dp)
+                                .background(palette.header)
+                        )
+                        Column(
+                            modifier = Modifier
+                                .fillMaxSize()
+                                .padding(horizontal = 6.dp, vertical = 6.dp),
+                            verticalArrangement = Arrangement.SpaceBetween
+                        ) {
+                            Box(
+                                Modifier
+                                    .fillMaxWidth(0.68f)
+                                    .height(12.dp)
+                                    .background(
+                                        palette.incoming.surface,
+                                        chatBubbleShape(norm.bubbleStyle, 5, isOutgoing = false, startsGroup = true, endsGroup = true)
+                                    )
+                            )
+                            Box(
+                                Modifier
+                                    .align(Alignment.End)
+                                    .fillMaxWidth(0.72f)
+                                    .height(14.dp)
+                                    .background(
+                                        palette.outgoing.surface,
+                                        chatBubbleShape(norm.bubbleStyle, 5, isOutgoing = true, startsGroup = true, endsGroup = true)
+                                    )
+                            )
+                        }
+                    }
+                }
+
+                Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                    Text(
+                        text = "Default chat theme",
+                        style = MaterialTheme.typography.titleMedium
+                    )
+                    Text(
+                        text = summary,
+                        style = MaterialTheme.typography.bodySmall,
+                        color = palette.accent
+                    )
+                    Text(
+                        text = "Customize themes, wallpapers, bubbles & live preview",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                }
+
+                Icon(Icons.Default.ChevronRight, contentDescription = null)
+            }
+        }
+    }
 }
 
 @Composable
@@ -294,7 +439,7 @@ private fun SettingsPreviewModeRow(
     Column(
         modifier = Modifier
             .fillMaxWidth()
-            .padding(horizontal = 32.dp, vertical = 8.dp)
+            .padding(horizontal = 16.dp, vertical = 8.dp)
     ) {
         Text(
             text = "Notification Preview",
@@ -338,7 +483,7 @@ private fun SettingsThemeRow(
     Column(
         modifier = Modifier
             .fillMaxWidth()
-            .padding(horizontal = 32.dp, vertical = 8.dp)
+            .padding(horizontal = 16.dp, vertical = 8.dp)
     ) {
         Text(
             text = "Theme",

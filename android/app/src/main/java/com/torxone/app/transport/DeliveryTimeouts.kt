@@ -12,5 +12,5 @@ object DeliveryTimeouts {
     const val FALLBACK_ATTEMPT_MS = 20_000L
     const val ROUTER_ATTEMPT_MS = 180_000L
     const val RECEIVER_ACK_MS = 30_000L
-    const val STREAM_IDLE_MS = 90_000L
+    const val STREAM_IDLE_MS = 300_000L
 }

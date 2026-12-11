@@ -13,7 +13,8 @@ data class ConnectionUxSnapshot(
     val error: String? = null,
     val sendingPaused: Boolean = false,
     val pendingControlDeliveries: Int = 0,
-    val torRetryAvailable: Boolean = false
+    val torRetryAvailable: Boolean = false,
+    val repairAvailable: Boolean = false
 )
 
 /** Presentation deliberately separates local transport readiness from remote delivery proof. */
@@ -23,7 +24,7 @@ object ConnectionUxPresentation {
         if (applicationSequence == null) return null
         val terminalStatus = status?.takeIf { it == "FAILED" || it == "EXPIRED" } ?: return null
         return "Delivery blocked · repair required" to
-            "An earlier saved message is marked ${terminalStatus.lowercase()} and blocks later messages. Its delivery acknowledgement or an explicit repair of that saved delivery can clear the block. Reconnecting or retrying the route does not reset it."
+            "An earlier saved message is marked ${terminalStatus.lowercase()} and blocks later messages. Secure delivery repair checks for a saved receipt and can replay a failed item. Later messages stay saved until the peer confirms the ordered head."
     }
 
     fun create(
@@ -54,7 +55,7 @@ object ConnectionUxPresentation {
         }
         return ConnectionUxSnapshot(headline, detail, internet, paths,
             when (verified) {
-                true -> "Identity marked verified locally; manual safety-number comparison not recorded"
+                true -> "Pairwise safety number confirmed on this device"
                 false -> "Identity not marked verified"
                 null -> "No direct-peer verification record"
             },

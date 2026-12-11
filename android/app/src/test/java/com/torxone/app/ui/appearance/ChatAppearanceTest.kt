@@ -28,6 +28,25 @@ class ChatAppearanceTest {
         assertEquals(ResolvedChatAppearance(global, true), AppearanceCodec.resolve(null, global, ConversationAppearanceEntity("id")))
         assertEquals(ResolvedChatAppearance(global, true), AppearanceCodec.resolve(null, global, null))
     }
+    @Test fun aPersonalOverrideTakesPrecedenceOverASharedTheme() {
+        val local = ChatAppearance(preset = "DEPTH", wallpaperType = "PHOTO",
+            wallpaperAssetId = "a".repeat(32), photoAccentId = "ROSE")
+        val shared = ResolvedChatAppearance(ChatAppearance(preset = "OCEAN"), false)
+        val previousRecord = AppearanceRecord(config = local)
+        assertEquals(shared, AppearanceCodec.resolve(AppearanceCodec.encodeRecord(previousRecord), ChatAppearance(), null, shared))
+        val personalRecord = previousRecord.copy(preferLocal = true)
+        assertEquals(local, AppearanceCodec.resolve(AppearanceCodec.encodeRecord(personalRecord), ChatAppearance(), null, shared).config)
+        val useLocalDefault = AppearanceCodec.encodeRecord(AppearanceRecord(inherit = true, preferLocal = true))
+        assertEquals("GRAPHITE", AppearanceCodec.resolve(useLocalDefault, ChatAppearance(), null, shared).config.preset)
+    }
+
+    @Test fun aManualAccentOverridesThePhotoAccent() {
+        val photo = ChatAppearance(preset = "DEPTH", wallpaperType = "PHOTO", photoAccentId = "VIOLET")
+        assertEquals("VIOLET", photo.effectiveAccentId)
+        assertEquals("AMBER", photo.copy(accentId = "AMBER").effectiveAccentId)
+        assertNull(photo.copy(wallpaperType = "NONE").normalized().effectiveAccentId)
+    }
+
     @Test fun localPhotoAndCropConfigurationRoundTrips() {
         val original = ChatAppearance(preset = "DEPTH", wallpaperType = "PHOTO", wallpaperAssetId = "a".repeat(32),
             dim = .5f, blur = 12f, photoZoom = 2f, photoPanX = -.4f, photoPanY = .6f, motionMode = "FULL")
